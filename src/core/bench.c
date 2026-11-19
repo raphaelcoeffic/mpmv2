@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "access.h"
 #include "bench.h"
 #include "bench_fasst.h"
 #include "bench_fhss.h"
@@ -31,7 +32,7 @@
 //   preset <name>                load a PHY preset (and its channel plan):
 //                                nrf1m nrf2m nrf250k xn250k, CC2500 ones with
 //                                their framing: frskyd frskyx frskyx2 frskyxeu
-//                                frskyx2eu hott hitec redpine
+//                                frskyx2eu access hott hitec redpine
 //                                redpineslow skyartec frskyv corona coronav2
 //                                fdv3 ares radiolink ikea sfhss tfhss tfhssair,
 //                                A7105 ones:
@@ -827,6 +828,11 @@ static const preset_t _presets[] = {
     // LBT: the same with CRC
     {"frskyxeu", 99976, 69750, 88, true, 2405000000, FRSKY_CH_SPACING, 4, CC_VAR},  // 307 kHz
     {"frskyx2eu", 99976, 69750, 88, true, 2405000000, FRSKY_CH_SPACING, 4, CC_CRC | CC_VAR},
+    // FrSky ACCESS (access.h): 125 kbps 2-FSK, 69.8 kHz deviation (UNI ACCESS's
+    // CC2500 setup: MDMCFG4/3 6C/3B, DEVIATN 53), sync D391 30/32, length,
+    // CRC; the ISRM's plan, 2403.97 MHz + n x 300 kHz. Telemetry: cc2500 89cb89cb
+    {"access", 124969, 69824, 89, true, ACCESS_CH_BASE_HZ, ACCESS_CH_SPACING_HZ, 4,
+     CC_CRC | CC_VAR},  // 350 kHz
     // HoTT: 250 kbps MSK (as 2-FSK, 62.5 kHz), fixed length, CRC, whitening, FEC.
     // ch = CC2500 CHANNR ((hop + 1) * 3)
     {"hott", 249939, 62500, 91, true, 2403012390, 338013, 4,
@@ -2316,6 +2322,217 @@ static void _cmd_tfhssrx(char* args)
   _tfhss_channel(park);
 }
 
+// FrSky ACCESS RX (access.h, doc/access.md), blocking: the TX's control
+// frames (sync D391) and the receivers' replies (89CB, the alternative RX
+// sync word) on one channel, or following the hops. Every frame printed as
+//   @af <t> <ch> <frame> hw=<ok|bad> crc=<ok|bad|-> rssi=<dBm> [foff=<kHz>]
+//       [id=<id>.<byte 2> key=<k> hop=<index>/<skip> at=<cur|next|-> mode=<m>]
+//       [rx_rssi=<dBm> | adc=<n>]
+// frame: the bytes after the length byte, as sent (XOR not undone); hw: the
+// CC2500 CRC; crc: the frame's own (D16) CRC; the bracket for a control
+// frame (33 or 23 bytes, not 03 01): at = cur if the hop index is the
+// channel the frame came on, next if it is the one after (else -); for a
+// reply (18 bytes, not 03 01): byte 3, the RSSI the receiver measures or
+// an ADC value (bit 7 clear).
+// Parked on ch, or (ch 255) scanning: ch 100, 101... every ACCESS_PARK_US
+// (one channel in 5 is on a TX's hop list: id % 5). follow: a control frame
+// with a good CRC locks on its id, the RX hops with the TX from the hop
+// state (each frame tells it), staying on the frame's channel for the reply
+// first (tlm, not in race mode) up to ACCESS_TLM_US after it. A hop without
+// its frame by ACCESS_LATE_US after its expected sync word moves on (period:
+// measured, from nominal 6975 / 3975 us); ACCESS_HOPS in a row: lost
+#define ACCESS_PARK_US 400000  // one cycle of 47 hops is 328 ms
+#define ACCESS_SCAN_FIRST 100
+// The frame reaches radio_receive() after its last byte: a control frame
+// (33 bytes, length and CRC) takes 2.3 ms after the sync word
+#define ACCESS_LATE_US (700 + 2600)
+#define ACCESS_TLM_US 6300
+#define ACCESS_PERIOD_US 6975
+#define ACCESS_RACE_PERIOD_US 3975
+
+static radio_status_t _access_channel(uint8_t ch)
+{
+  _channel = ch;
+  return _radio_set_frequency(_ch_khz(ch) + _trim_khz);
+}
+
+static void _access_retune(uint8_t ch)
+{
+  _radio_rx_stop();
+  _access_channel(ch);
+  _rx_start();
+}
+
+static void _cmd_accessrx(char* args)
+{
+  uint32_t secs = _number_or(&args, 10), park = _number_or(&args, 255);
+  uint32_t follow = _number_or(&args, 1), tlm = _number_or(&args, 1);
+  bool scan = park == 255;
+  if (secs > 3600 || (park > ACCESS_BIND_CH && !scan) || follow > 1 || tlm > 1 || _sx) {
+    _print("@err usage: accessrx [secs] [ch, 255 = scan] [follow] [tlm] (chip cc2652)\r\n");
+    return;
+  }
+  if (!_load_preset("access")) return;
+  radio_set_rx_sync_alt((uint32_t)ACCESS_SYNC_RX << 16 | ACCESS_SYNC_RX);
+  _rx_len = ACCESS_FRAME_MAX + 1;  // the length byte too
+  _rx_fixed = false;
+  _rx_raw = 0;
+  uint8_t c = scan ? ACCESS_SCAN_FIRST : park;
+  if (_access_channel(c) != RADIO_OK || !_rx_start()) {
+    _report_radio_error("accessrx");
+    radio_set_rx_sync_alt(0);
+    return;
+  }
+  _printf("@ok accessrx secs=%lu ch=%lu follow=%lu tlm=%lu\r\n", secs, park, follow, tlm);
+
+  // Locked on lock_id (its table): listening for hop index li, expected
+  // at t_exp; after a control frame on its channel until t_tlm (wait_tlm)
+  uint8_t table[ACCESS_HOPS];
+  bool locked = false, wait_tlm = false, have_table = false;
+  uint16_t lock_id = 0, table_id = 0;
+  uint8_t skip = 1, li = 0, last_ci = 0, misses = 0;
+  uint32_t period = ACCESS_PERIOD_US, t_exp = 0, t_tlm = 0, t_last = 0, t_park = micros();
+  uint32_t frames = 0, control = 0, telemetry = 0, setup = 0, hw_bad = 0, crc_bad = 0;
+  uint32_t missed = 0, locks = 0, lost = 0, restarts = 0, at_cur = 0, at_next = 0, at_none = 0;
+  radio_packet_t pkt;
+  uint32_t t_end = micros() + secs * 1000000;
+  while ((secs == 0 || micros_before(t_end)) && !_host_stop()) {
+    if (_radio_receive(&pkt)) {
+      uint8_t rx_ch = _channel;
+      uint8_t p[FRAME_PAYLOAD_MAX], len;
+      uint16_t pcf;
+      frame_result_t res = frame_decode_pcf(&_frame, pkt.data, pkt.len, _rx_len, p, &len, &pcf);
+      if (res == FRAME_SHORT || len < 2) continue;
+      frames++;
+      _led_event(res == FRAME_OK ? BENCH_LED_RX : BENCH_LED_RX_BAD);
+      const uint8_t* f = p + 1;
+      uint8_t n = len - 1;
+      bool is_setup = n >= 2 && access_is_setup(f);
+      bool tlm_len = n == ACCESS_TELEMETRY_LEN && !is_setup;
+      uint8_t key_rx = tlm_len ? access_key_rx(access_id(f)) : 0;
+      bool hw = res == FRAME_OK;
+      bool crc = n >= 5 && (tlm_len ? access_tlm_crc_ok(f, n, key_rx) : access_crc_ok(f, n));
+      hw_bad += !hw;
+      crc_bad += hw && !crc;
+      bool is_control = crc && !is_setup && (n == ACCESS_CONTROL_LEN || n == ACCESS_RACE_LEN);
+      bool is_tlm = crc && !is_setup && n == ACCESS_TELEMETRY_LEN;
+      setup += crc && is_setup;
+      control += is_control;
+      telemetry += is_tlm;
+      uint8_t key = 0, idx = 0, sk = 0, mode = 0;
+      const char* at = "-";
+      if (is_control) {
+        uint16_t id = access_id(f);
+        key = access_key_tx(id);
+        access_hop_state(f, key, &idx, &sk);
+        mode = access_mode(f, key);
+        if (!have_table || table_id != id) {
+          access_hop_table(id, table);
+          table_id = id;
+          have_table = true;
+        }
+        uint8_t pidx = (idx + ACCESS_HOPS - (sk ? sk : 1) % ACCESS_HOPS) % ACCESS_HOPS;
+        int ci = -1;
+        if (idx < ACCESS_HOPS && table[idx] == rx_ch) {
+          at = "cur";
+          at_cur++;
+          ci = idx;
+        } else if (idx < ACCESS_HOPS && table[pidx] == rx_ch) {
+          at = "next";
+          at_next++;
+          ci = pidx;
+        } else {
+          at_none++;
+        }
+        if (follow && ci >= 0 && (!locked || id == lock_id)) {
+          if (locked && sk == skip) {
+            uint8_t k = access_hops_between(last_ci, ci, sk);
+            uint32_t dt = pkt.timestamp_us - t_last;
+            if (k > 0 && k <= 4) {
+              dt /= k;
+              if (dt > period * 3 / 4 && dt < period * 5 / 4) period = (7 * period + dt) / 8;
+            }
+          } else if (!locked) {
+            locks++;
+            period = mode == ACCESS_MODE_RACE ? ACCESS_RACE_PERIOD_US : ACCESS_PERIOD_US;
+            _printf("@lock %lu ch=%u id=%04x.%02x skip=%u at=%s\r\n", pkt.timestamp_us, rx_ch, id,
+                    f[2], sk, at);
+          }
+          locked = true;
+          lock_id = id;
+          skip = sk;
+          last_ci = ci;
+          t_last = pkt.timestamp_us;
+          misses = 0;
+          li = access_next(ci, skip);
+          t_exp = t_last + period;
+          if (tlm && mode != ACCESS_MODE_RACE) {
+            wait_tlm = true;
+            t_tlm = t_last + ACCESS_TLM_US;
+          } else {
+            wait_tlm = false;
+            _access_retune(table[li]);
+          }
+        }
+      } else if (is_tlm && locked && wait_tlm && access_id(f) == lock_id) {
+        // The reply: on to the next hop at once
+        wait_tlm = false;
+        _access_retune(table[li]);
+      }
+      _printf("@af %lu %u ", pkt.timestamp_us, rx_ch);
+      _print_hex(f, n);
+      _printf(" hw=%s crc=%s rssi=%d", hw ? "ok" : "bad", n >= 5 ? (crc ? "ok" : "bad") : "-",
+              pkt.rssi);
+      if (pkt.freq_offset != RADIO_FREQ_OFFSET_NONE) _printf(" foff=%d", pkt.freq_offset);
+      if (is_control)
+        _printf(" id=%04x.%02x key=%02x hop=%u/%u at=%s mode=%s", access_id(f), f[2], key, idx, sk,
+                at,
+                mode == ACCESS_MODE_RACE   ? "race"
+                : mode == ACCESS_MODE_24CH ? "24"
+                : mode == ACCESS_MODE_16CH ? "16"
+                                           : "8");
+      if (is_tlm) {
+        uint8_t b3 = f[3] ^ key_rx;
+        if (b3 & 0x80) _printf(" rx_rssi=%d", (b3 & 0x7F) - 120);
+        else _printf(" adc=%u", b3);
+      }
+      _print("\r\n");
+    } else if (wait_tlm && !micros_before(t_tlm)) {
+      wait_tlm = false;
+      _access_retune(table[li]);
+    } else if (locked && !wait_tlm && !micros_before(t_exp + ACCESS_LATE_US)) {
+      // No frame on hop li
+      missed++;
+      if (++misses >= ACCESS_HOPS) {
+        locked = false;
+        lost++;
+        c = scan ? ACCESS_SCAN_FIRST : park;
+        t_park = micros();
+        _printf("@lost %lu\r\n", t_park);
+        _access_retune(c);
+      } else {
+        li = access_next(li, skip);
+        t_exp += period;
+        _access_retune(table[li]);
+      }
+    } else if (!locked && scan && !micros_before(t_park + ACCESS_PARK_US)) {
+      c = c >= ACCESS_SCAN_FIRST + 9 ? ACCESS_SCAN_FIRST : c + 1;
+      t_park = micros();
+      _access_retune(c);
+    } else if (!radio_rx_active()) {
+      restarts++;
+      _rx_start();
+    }
+  }
+  _radio_rx_stop();
+  radio_set_rx_sync_alt(0);
+  _printf("@end accessrx frames=%lu control=%lu telemetry=%lu setup=%lu hw_bad=%lu crc_bad=%lu "
+          "missed=%lu locks=%lu lost=%lu period=%lu at_cur=%lu at_next=%lu at_none=%lu "
+          "restarts=%lu\r\n",
+          frames, control, telemetry, setup, hw_bad, crc_bad, missed, locks, lost, period, at_cur,
+          at_next, at_none, restarts);
+}
+
 // FASST RX (bench_fasst.c), blocking
 static void _cmd_fasstrx(char* args)
 {
@@ -2994,6 +3211,7 @@ static void _process_line(char* line)
   else if (!strcmp(cmd, "sfhss")) _cmd_sfhss(args);
   else if (!strcmp(cmd, "tfhss")) _cmd_tfhss(args);
   else if (!strcmp(cmd, "tfhssrx")) _cmd_tfhssrx(args);
+  else if (!strcmp(cmd, "accessrx")) _cmd_accessrx(args);
   else if (!strcmp(cmd, "fasstrx")) _cmd_fasstrx(args);
   else if (!strcmp(cmd, "jetirx")) _cmd_jetirx(args);
   else if (!strcmp(cmd, "fhtab")) _cmd_fhtab(args);
