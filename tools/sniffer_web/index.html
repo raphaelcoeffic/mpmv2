@@ -18,10 +18,12 @@
   Mini-Z (preset kyosho, rx 38 on the Kyosho FHSS bind channels: is the 4PM+'s
   Mini-Z Evo that protocol?). Sanwa / Airtronics FHSS (Cypress DSSS: CYRF6936,
   or WirelessUSB LS / LR without preamble in FHSS-1; protocol unknown):
-  rssiscan surveys with the transmitter off and on, then on the channels the
-  transmitter added (quiet ones first) rssitrace (burst times) and rxraw 1000 65
+  rssiscan surveys with the transmitter off and on, then on the channel the
+  transmitter added (quiet ones first) rssitrace (burst times) and rxraw 1400 65
   (each capture started by carrier sense) after 1-byte sync word pairs in turn,
-  for doc/sanwa/tools/ls_blind.py (and cyrf_blind.py).
+  with timed prompts (one stick or switch at a time, "@mark" lines), a sweep
+  over every channel (hop order), a bind; for doc/sanwa/tools/fhss1/ (and
+  ls_blind.py, cyrf_blind.py).
   Web Serial: Chrome, Edge, Firefox 151+ (desktop).
 
   Saved as a .zip holding the capture file (deflate with CompressionStream,
@@ -35,7 +37,8 @@
   "@ok stop ...". T-FHSS ch is the channel n = 1..31 it starts on (follow=0:
   stays on), the others the bench ch. Sanwa: "@rssi ..." lines (surveys) or
   "@burst ...", "@end rssitrace ..." and "@raw ..." lines, an "@ok sync=..
-  alt=.." and "@ok stop ..." per sync word pair.
+  alt=.." and "@ok stop ..." per sync word pair (and "@ok ch=.." per channel
+  in the sweep, ch=0-82), "@mark <ms since the start> <prompt>" lines.
 -->
 <style>
 :root {
@@ -94,6 +97,7 @@ progress { width: 100%; height: 10px; margin-top: 10px; }
 .step:first-child { border-top: 0; }
 .step h3 { font-size: 1rem; margin: 0; }
 .step .what { color: var(--muted); font-size: .95em; margin: 2px 0 6px; }
+.step .prompt { font-size: 1.35rem; font-weight: 600; margin: 8px 0 2px; }
 .step .live { font-variant-numeric: tabular-nums; font-size: .9em; margin-top: 6px; }
 .badge { font-size: .8em; padding: 1px 8px; border-radius: 10px; border: 1px solid currentColor; margin-left: 6px; }
 .done { color: var(--ok); }
@@ -197,7 +201,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "10";
+const PAGE_VERSION = "11";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -235,21 +239,57 @@ const KYOSHO_BIND_CH = 13, KYOSHO_BIND_CH2 = 140;
 // recordings go on the channels it adds (busiest first, 3 MHz apart, quiet
 // ones with the transmitter off first), else on SANWA_CH. FHSS-1 (Airtronics
 // RDS 8000, 2026-11-29) sends no CYRF preamble: WirelessUSB LS / LR, PN coded
-// bits only. So each capture starts on energy (rxraw 1000 65: RF core carrier
-// sense at -65 dBm, then 1000 bytes = 8 ms) after a 1-byte sync word, which
-// must occur in the chips: three pairs in turn (42 07 then 1a 13 cover all 63
-// CYRF codes of MULTI + the LS default in any chip order; 56 e8 worked on both
-// rig codes). Rig (4-in-1 CYRF6936, SOP and preamble off): 64 / 32 chip SDR and
-// 32 chip DDR decoded blind. First rssitrace (2 s): burst lengths and times
+// bits only, 64 chips a bit from the DSM code table (doc/sanwa/README.md), on
+// each channel once per 1.21 s hop cycle for 10.4 ms. So each capture starts
+// on energy (rxraw 1400 65: RF core carrier sense at -65 dBm, then 1400 bytes
+// = 11.2 ms, the whole hop) after a 1-byte sync word, which must occur in the
+// chips: two pairs in turn, one hop cycle each (84 fd and 83 fa: 37 of the 41
+// DSM codes each, all together). Single-channel steps: rssitrace first (2 s,
+// burst times, t0= on the @raw time base). The sweep goes over every channel
+// (the hop order and the code of each channel); the positions step logs the
+// prompts it shows as "@mark <ms> <text>" lines
 const SANWA_SCAN = "rssiscan 0 82 150", SANWA_CH = [20, 45, 70];
-const SANWA_SYNCS = ["42 07", "1a 13", "56 e8"];
-const SANWA_PHASES = (ch, secs) => {
-  const each = (secs - 3) / SANWA_SYNCS.length;
+const SANWA_SYNCS = ["84 fd", "83 fa"], SANWA_RAW = "rxraw 1400 65", SANWA_HOP_S = 1.3;
+const SANWA_SWEEP = Array.from({ length: 83 }, (_, i) => i);
+const SANWA_HOLD_S = 7;
+const SANWA_PROMPTS = [
+  "All sticks centred, switches and knobs in their usual position",
+  "Elevator: stick pushed fully forward (away from you), hold it",
+  "Elevator: stick pulled fully back (towards you), hold it",
+  "Elevator: back to centre",
+  "Aileron: stick fully right, hold it",
+  "Aileron: stick fully left, hold it",
+  "Aileron: back to centre",
+  "Throttle: stick fully up (forward), hold it",
+  "Throttle: stick fully down (back)",
+  "Throttle: to the middle",
+  "Rudder: stick fully right, hold it",
+  "Rudder: stick fully left, hold it",
+  "Rudder: back to centre",
+  "Channel 5: switch or knob to its other end (if it has none, just wait)",
+  "Channel 5: back to its usual position",
+  "Channel 6: switch or knob to its other end",
+  "Channel 6: back",
+  "Channel 7: switch or knob to its other end",
+  "Channel 7: back",
+  "Channel 8: switch or knob to its other end",
+  "Channel 8: back. Done, all centred",
+];
+// Raw captures with the sync pairs in turn for secs, after the given commands
+const sanwaRaw = (first, secs) => Array.from({ length: Math.max(1, Math.round(secs / SANWA_HOP_S)) },
+  (_, k) => ({ cmds: [...(k ? ["stop"] : first), `sync ${SANWA_SYNCS[k % SANWA_SYNCS.length]}`, SANWA_RAW],
+               secs: SANWA_HOP_S }));
+const SANWA_PHASES = (step) => {
+  if (step.sweep) {
+    // every channel, one hop cycle per sync pair
+    return SANWA_SWEEP.flatMap((ch, i) => SANWA_SYNCS.map((w, k) => ({
+      cmds: [...(i || k ? ["stop"] : ["preset dsm"]), ...(k ? [] : [`ch ${ch}`]), `sync ${w}`, SANWA_RAW],
+      secs: SANWA_HOP_S })));
+  }
   return [
-    { cmds: ["preset dsm", `ch ${ch}`, "rssitrace 2000 65"], until: "@end rssitrace", secs: 3,
+    { cmds: ["preset dsm", `ch ${step.ch}`, "rssitrace 2000 65"], until: "@end rssitrace", secs: 3,
       blocking: true },
-    ...SANWA_SYNCS.map((w, i) => ({ cmds: [...(i ? ["stop"] : []), `sync ${w}`, "rxraw 1000 65"],
-                                    secs: each })),
+    ...sanwaRaw([], step.secs - 3),
   ];
 };
 let sanwaSurvey = { off: null, on: null };
@@ -360,7 +400,7 @@ const SYSTEMS = {
   sanwa: {
     name: "Sanwa", file: "sanwa",
     cmds: (step) => ["preset dsm", "sync cccccc", SANWA_SCAN],  // surveys
-    phases: (step) => SANWA_PHASES(step.ch, step.secs),
+    phases: SANWA_PHASES,
     packet: "@raw ", count: "none",
     modes: ["FHSS-1", "FHSS-2", "FHSS-3", "FHSS-4T", "FH4 / FH4T", "FH5", "Other (write it in the note)",
             "Don't know"],
@@ -369,16 +409,14 @@ const SYSTEMS = {
         what: "Switch the transmitter off. The stick listens to every channel to see what else is on the air (Wi-Fi...). Keep phones and other radios away." },
       { title: "Survey, transmitter ON", secs: 20, survey: "on", packet: "@rssi ",
         what: "Switch the transmitter on, sticks centred, 30 cm to 1 m from the stick. The stick listens to every channel again: the difference shows the channels it uses." },
-      { title: "Transmitter on, sticks centred", secs: 30, ch: () => sanwaCh(0),
-        what: "Transmitter on, sticks centred, nothing to do. This one listens on the busiest channel of the survey." },
-      { title: "Sticks moving", secs: 30, ch: () => sanwaCh(0),
-        what: "Move all sticks slowly from end to end, one after the other." },
-      { title: "Another channel", secs: 30, ch: () => sanwaCh(1),
-        what: "Sticks centred again, nothing to do: this one listens on another channel." },
+      { title: "Sticks and switches, one at a time", secs: 3 + SANWA_PROMPTS.length * SANWA_HOLD_S,
+        ch: () => sanwaCh(0), prompts: SANWA_PROMPTS.map((t) => [SANWA_HOLD_S, t]),
+        what: "Follow the instructions that appear here, large, every " + SANWA_HOLD_S + " seconds: one stick or switch at a time, held at its end until the next one. Keep the transmitter where it was for the survey." },
+      { title: "Band sweep, hands off", secs: Math.ceil(SANWA_SWEEP.length * SANWA_SYNCS.length * SANWA_HOP_S * 1.4),
+        ch: "0-82", sweep: true, endWithPhases: true,
+        what: "About 4 to 5 minutes. Transmitter on, sticks centred, don't touch it and don't switch it off: the stick listens to every channel in turn, to learn the order the transmitter hops in." },
       { title: "Link (bind) a receiver (optional)", secs: 40, ch: () => sanwaCh(0),
         what: "Only if you have a receiver: link (bind) it as its manual says, close to the transmitter. Skip this step if you have none." },
-      { title: "Third channel", secs: 30, ch: () => sanwaCh(2),
-        what: "Sticks centred, nothing to do: one more channel." },
     ],
   },
 };
@@ -764,8 +802,8 @@ async function afterConnect() {
 // SNIFFER_VERSION (2: tfhssrx keeps up with SR's 1.2 ms frames, 3: tfhssrx
 // air for T-FHSS Air, 4: tfhssrx follows a Surface bind over the list, 5:
 // and hears the receiver's reply on the next list channel, 6: rssiscan, 7:
-// rxraw carrier sense, sync alt word, rssitrace)
-const SNIFFER_VERSION = 7;
+// rxraw carrier sense, sync alt word, rssitrace, 8: rxraw 1400, rssitrace t0=)
+const SNIFFER_VERSION = 8;
 async function sniffingWorks() {
   if (Number((bench.info.match(/sniffer=(\d+)/) || [])[1] || 0) < SNIFFER_VERSION) return false;
   try {
@@ -993,7 +1031,14 @@ async function record(step, index, li) {
   let ended;
   const endSeen = new Promise((r) => (ended = r));
   const t0 = performance.now();
-  let lastShown = 0, recent = [], timer = null;
+  let lastShown = 0, recent = [], timer = null, promptTimer = null;
+  const promptEl = li.querySelector(".prompt") || (() => {
+    const el = document.createElement("div");
+    el.className = "prompt";
+    li.querySelector(".live").before(el);
+    return el;
+  })();
+  promptEl.textContent = "";
   const show = () => {
     const secs = Math.round((performance.now() - t0) / 1000);
     let text = `${secs} / ${step.secs} s · ${rec.packets} packets · ${recent.length}/s`;
@@ -1043,6 +1088,8 @@ async function record(step, index, li) {
       if (stopped) return;
       stopped = true;
       clearTimeout(timer);
+      clearTimeout(promptTimer);
+      if (step.prompts) promptEl.textContent = "";
       if (oneCh) {
         if (tracing) {  // a blocking command: a newline ends it
           await link.writeText("\n");
@@ -1101,6 +1148,11 @@ async function record(step, index, li) {
           if (stopped) return;
           ({ end } = await startPhase(ph));
         }
+        // The sweep ends with its last channel (secs is only an upper bound)
+        if (step.endWithPhases) {
+          await end;
+          if (!stopped && running) running.stop();
+        }
       })().catch((e) => rec.lines.push("@err " + e.message));
     } else if (oneCh) {
       for (const c of sys.cmds(step)) rec.lines.push("@ok " + (await benchCmd(c)));
@@ -1117,6 +1169,17 @@ async function record(step, index, li) {
     return;
   }
   if (!stopped) timer = setTimeout(() => running && running.stop(), step.secs * 1000);
+  // Timed prompts (Sanwa positions): shown large, logged as "@mark <ms> <text>"
+  if (!stopped && step.prompts) {
+    const next = (i) => {
+      if (stopped || i >= step.prompts.length) return;
+      const [secs, text] = step.prompts[i];
+      promptEl.textContent = `${i + 1}/${step.prompts.length}: ${text}`;
+      rec.lines.push(`@mark ${Math.round(performance.now() - t0)} ${text}`);
+      promptTimer = setTimeout(() => next(i + 1), secs * 1000);
+    };
+    next(0);
+  }
 }
 
 // A .zip with one file: deflated where the browser has CompressionStream
