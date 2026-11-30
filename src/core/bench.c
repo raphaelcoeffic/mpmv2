@@ -122,7 +122,9 @@
 //   rssitrace [ms] [dbm] [gap_us]  bursts at or above -dbm (default 70) on the
 //                                current channel for ms (default 1000):
 //                                @burst <us> <len_us> max=<dBm> (gaps up to
-//                                gap_us, default 30, merged), then @end rssitrace
+//                                gap_us, default 30, merged; us from t0= in
+//                                the @ok, micros() as @rx / @raw), then @end
+//                                rssitrace
 //   rssiscan [first] [last] [ms] [dbm]  RSSI survey on the current PHY and channel
 //                                plan, channels first..last (default 0..83), ms
 //                                each (default 200): @rssi <ch> <MHz>
@@ -696,8 +698,9 @@ static void _print_chip()
 // "sniffer=" check): 2 = tfhssrx retunes before printing (SR's 1.2 ms frames),
 // 3 = tfhssrx air (T-FHSS Air), 4 = tfhssrx follows a Surface bind, 5 = and
 // hears its reply on the next list channel, 6 = rssiscan (Sanwa survey), 7 = rxraw
-// carrier sense level, rssitrace, sync alt word (preamble-less WirelessUSB LS/LR)
-#define BENCH_SNIFFER_VERSION 7
+// carrier sense level, rssitrace, sync alt word (preamble-less WirelessUSB LS/LR),
+// 8 = rxraw up to 1400 bytes (CC2652), rssitrace t0=
+#define BENCH_SNIFFER_VERSION 8
 
 static void _cmd_info()
 {
@@ -2459,9 +2462,9 @@ static void _cmd_rssitrace(char* args)
   }
   if (!_need_phy()) return;
   _job_stop();
-  _printf("@ok rssitrace ch=%d ms=%lu dbm=%d gap=%lu\r\n", _channel, ms, dbm, gap);
   radio_rx_start(RADIO_MAX_PKT_LEN);
   uint32_t t0 = micros(), samples = 0, n = 0, lost = 0, last = t0;
+  _printf("@ok rssitrace ch=%d ms=%lu dbm=%d gap=%lu t0=%lu\r\n", _channel, ms, dbm, gap, t0);
   uint32_t start = 0, end = 0;  // current burst: first and last sample at or above
   int8_t top = RADIO_RSSI_NONE;
   bool in = false;

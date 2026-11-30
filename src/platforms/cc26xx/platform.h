@@ -8,8 +8,9 @@
 #define RADIO_MAX_PKT_LEN 255
 #define LOG_SIZE 1024  // power of 2
 #else
-// The advanced RF core commands above 255 bytes (CYRF6936 SDR: 1 KB for 16)
-#define RADIO_MAX_PKT_LEN 1100
+// The advanced RF core commands above 255 bytes (CYRF6936 SDR: 1 KB for 16;
+// rxraw: 11.2 ms, a whole Airtronics FHSS-1 hop of 10.4 ms)
+#define RADIO_MAX_PKT_LEN 1400
 #define LOG_SIZE 4096  // power of 2
 #endif
 
