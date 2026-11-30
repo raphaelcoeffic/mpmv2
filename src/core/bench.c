@@ -48,7 +48,8 @@
 //                                (0x1F), strict (0x32) for weak RX sync words
 //   ovr [word...]                up to 8 raw RF core override words added to
 //                                the setup (register experiments), none = clear
-//   sync <hex>                   raw framing: sync word, 1 to 4 bytes
+//   sync <hex> [alt]             raw framing: sync word, 1 to 4 bytes; alt: a
+//                                second RX sync word as long (RF core: either)
 //   nrf <addr> [crc_bytes] [sync_bytes]  NRF24L01 framing, addr as written to
 //                                TX_ADDR (LSByte first), 3 to 5 bytes, crc 0..2
 //                                (default 2), address bytes used as sync word 2..4
@@ -112,8 +113,16 @@
 //                                CC2500 variable length), the RF core ends
 //                                each packet at its length; fixed: receive
 //                                the maximum length instead
-//   rxraw <len>                  receive continuously, len air bytes after the
-//                                sync word, no framing: @raw
+//   rxraw <len> [dbm]            receive continuously, len air bytes after the
+//                                sync word, no framing: @raw; with dbm, each
+//                                capture waits for the RSSI at or above -dbm
+//                                (RF core carrier sense, CC26xx): with a short
+//                                sync word (1 byte) a capture started by energy,
+//                                nothing assumed about the framing
+//   rssitrace [ms] [dbm] [gap_us]  bursts at or above -dbm (default 70) on the
+//                                current channel for ms (default 1000):
+//                                @burst <us> <len_us> max=<dBm> (gaps up to
+//                                gap_us, default 30, merged), then @end rssitrace
 //   rssiscan [first] [last] [ms] [dbm]  RSSI survey on the current PHY and channel
 //                                plan, channels first..last (default 0..83), ms
 //                                each (default 200): @rssi <ch> <MHz>
@@ -198,6 +207,8 @@ static uint8_t _seq;
 static uint8_t _rx_len;
 static bool _rx_fixed;  // the maximum length even with a length field
 static uint16_t _rx_raw;  // rxraw: air bytes after the sync word, printed as received
+static int8_t _rx_raw_min = RADIO_RSSI_NONE;  // rxraw: carrier sense level, NONE = off
+static uint32_t _raw_sync_alt;                // raw framing: second RX sync word, 0 = none
 
 static uint32_t _stat_tx;
 static uint32_t _stat_rx;
@@ -336,7 +347,8 @@ static void _set_sync_word()
     return;
   }
   radio_set_sync_word(frame_tx_sync(&_frame), frame_rx_sync(&_frame));
-  radio_set_rx_sync_alt(frame_rx_sync_alt(&_frame));
+  radio_set_rx_sync_alt(_frame.type == FRAME_RAW && _raw_sync_alt ? _raw_sync_alt
+                                                                   : frame_rx_sync_alt(&_frame));
 }
 
 static radio_status_t _radio_init()
@@ -470,7 +482,12 @@ static bool _report_packet_on(const radio_packet_t* pkt, int channel)
   if (_rx_raw) {
     _led_event(BENCH_LED_RX);
     _printf("@raw %lu %d ", pkt->timestamp_us, channel);
-    _print_hex(pkt->data, pkt->len);
+    // A line of 1000 characters blocks some 11 ms: keep a long RX drained
+    // in between (CC27xx FIFO)
+    for (uint16_t i = 0; i < pkt->len; i += 32) {
+      _print_hex(pkt->data + i, pkt->len - i < 32 ? pkt->len - i : 32);
+      if (!_sx) radio_poll();
+    }
     _printf(" rssi=%d\r\n", pkt->rssi);
     return false;
   }
@@ -509,6 +526,8 @@ static uint16_t _rx_var_len(const uint8_t* data, uint16_t n, void* ctx)
 
 static bool _rx_start()
 {
+  if (_rx_raw && _rx_raw_min != RADIO_RSSI_NONE)
+    return !_sx && radio_rx_start_cs(_rx_raw, _rx_raw_min) == RADIO_OK;
   if (_rx_raw) return _radio_rx_start(_rx_raw) == RADIO_OK;
   uint8_t hdr_len = frame_rx_hdr_len(&_frame);
   uint16_t max_len = frame_rx_len(&_frame, _rx_len);
@@ -676,8 +695,9 @@ static void _print_chip()
 // Raised when the sniffer page needs the new behaviour of a command (its
 // "sniffer=" check): 2 = tfhssrx retunes before printing (SR's 1.2 ms frames),
 // 3 = tfhssrx air (T-FHSS Air), 4 = tfhssrx follows a Surface bind, 5 = and
-// hears its reply on the next list channel, 6 = rssiscan (Sanwa survey)
-#define BENCH_SNIFFER_VERSION 6
+// hears its reply on the next list channel, 6 = rssiscan (Sanwa survey), 7 = rxraw
+// carrier sense level, rssitrace, sync alt word (preamble-less WirelessUSB LS/LR)
+#define BENCH_SNIFFER_VERSION 7
 
 static void _cmd_info()
 {
@@ -1096,10 +1116,13 @@ static void _cmd_pwr(char* args)
 
 static void _cmd_sync(char* args)
 {
-  uint8_t buf[4];
-  int len = _hex(args, buf, sizeof(buf));
-  if (len <= 0) {
-    _print("@err usage: sync <hex>, 1 to 4 bytes\r\n");
+  uint8_t buf[4], alt[4];
+  char* word = _next_arg(&args);
+  char* alt_word = _next_arg(&args);
+  int len = word ? _hex(word, buf, sizeof(buf)) : -1;
+  int alt_len = alt_word ? _hex(alt_word, alt, sizeof(alt)) : 0;
+  if (len <= 0 || (alt_word && alt_len != len)) {
+    _print("@err usage: sync <hex> [rx alt hex], 1 to 4 bytes (alt: as long)\r\n");
     return;
   }
 
@@ -1107,9 +1130,17 @@ static void _cmd_sync(char* args)
   memcpy(_frame.addr, buf, len);
   _frame.addr_len = len;
   _frame.prefix_len = 0;
+  _raw_sync_alt = 0;
+  if (alt_word) {
+    // The same layout as the main word's (frame_rx_sync())
+    frame_t f = _frame;
+    memcpy(f.addr, alt, len);
+    if (frame_init(&f)) _raw_sync_alt = frame_rx_sync(&f);
+  }
   if (!_apply_frame()) return;
-  _printf("@ok framing=raw sync=%08lx bits=%u\r\n", frame_tx_sync(&_frame),
-          frame_sync_bits(&_frame));
+  _printf("@ok framing=raw sync=%08lx bits=%u", frame_tx_sync(&_frame), frame_sync_bits(&_frame));
+  if (_raw_sync_alt) _printf(" alt=%08lx", _raw_sync_alt);
+  _print("\r\n");
 }
 
 static void _cmd_nrf(char* args)
@@ -1653,14 +1684,17 @@ static void _cmd_rx(char* args)
 // Long raw capture: len air bytes after the sync word, no framing
 static void _cmd_rxraw(char* args)
 {
-  uint32_t len;
-  if (!_number(&args, &len) || len == 0 || len > RADIO_MAX_PKT_LEN) {
-    _print("@err usage: rxraw <air_len>\r\n");
+  uint32_t len, dbm = 0;
+  bool ok = _number(&args, &len);
+  if (ok) dbm = _number_or(&args, 0);
+  if (!ok || len == 0 || len > RADIO_MAX_PKT_LEN || dbm > 127) {
+    _print("@err usage: rxraw <air_len> [-dBm carrier sense level, e.g. 70]\r\n");
     return;
   }
   if (!_need_phy()) return;
   _job_stop();
   _rx_raw = len;
+  _rx_raw_min = dbm ? -(int)dbm : RADIO_RSSI_NONE;
   _stat_tx = _stat_rx = _stat_err = 0;
   if (!_rx_start()) {
     _rx_raw = 0;
@@ -1668,7 +1702,9 @@ static void _cmd_rxraw(char* args)
     return;
   }
   _job = JOB_RX;
-  _printf("@ok rxraw len=%lu\r\n", len);
+  _printf("@ok rxraw len=%lu", len);
+  if (dbm) _printf(" min=%d", _rx_raw_min);
+  _print("\r\n");
 }
 
 // FASST 10ch TX experiment (bench_fasst.c), blocking
@@ -2398,6 +2434,74 @@ static void _cmd_rssiscan(char* args)
   if (!_apply_phy()) _report_radio_error("radio init");
 }
 
+// Burst timing on the current channel (packet length, period, dwell of an
+// unknown system), blocking: RSSI polled as fast as it comes (a few us),
+// runs at or above the threshold kept in RAM and printed at the end
+#define RSSITRACE_MAX 600
+
+static void _cmd_rssitrace(char* args)
+{
+  static struct {
+    uint32_t t;
+    uint32_t len;
+    int8_t max;
+  } bursts[RSSITRACE_MAX];
+  uint32_t ms = _number_or(&args, 1000);
+  int dbm = -(int)_number_or(&args, 70);
+  uint32_t gap = _number_or(&args, 30);
+  if (ms == 0 || ms > 10000 || gap > 10000) {
+    _print("@err usage: rssitrace [ms] [-dBm threshold, e.g. 70] [merge gap_us]\r\n");
+    return;
+  }
+  if (_sx) {
+    _print("@err rssitrace: CC26xx radio only\r\n");
+    return;
+  }
+  if (!_need_phy()) return;
+  _job_stop();
+  _printf("@ok rssitrace ch=%d ms=%lu dbm=%d gap=%lu\r\n", _channel, ms, dbm, gap);
+  radio_rx_start(RADIO_MAX_PKT_LEN);
+  uint32_t t0 = micros(), samples = 0, n = 0, lost = 0, last = t0;
+  uint32_t start = 0, end = 0;  // current burst: first and last sample at or above
+  int8_t top = RADIO_RSSI_NONE;
+  bool in = false;
+  while (micros() - t0 < ms * 1000 && !_host_stop()) {
+    int8_t r = radio_rssi();
+    uint32_t t = micros();
+    if (r == RADIO_RSSI_NONE) {
+      if (!radio_rx_active()) radio_rx_start(RADIO_MAX_PKT_LEN);  // ended by a packet
+      continue;
+    }
+    samples++;
+    last = t;
+    if (r >= dbm) {
+      if (!in) {
+        in = true;
+        start = t;
+        top = r;
+      }
+      end = t;
+      if (r > top) top = r;
+    } else if (in && t - end > gap) {
+      in = false;
+      if (n < RSSITRACE_MAX) {
+        bursts[n].t = start - t0;
+        bursts[n].len = end - start;
+        bursts[n].max = top;
+        n++;
+      } else {
+        lost++;
+      }
+    }
+  }
+  radio_rx_stop();
+  for (uint32_t i = 0; i < n; i++)
+    _printf("@burst %lu %lu max=%d\r\n", bursts[i].t, bursts[i].len, bursts[i].max);
+  _printf("@end rssitrace bursts=%lu lost=%lu open=%d samples=%lu sample_us=%lu\r\n", n, lost,
+          in, samples, samples ? (last - t0) / samples : 0);
+  if (!_apply_phy()) _report_radio_error("radio init");
+}
+
 // FASSTest receiver emulator (bench_fasst.c), blocking
 static void _cmd_ftrx(char* args)
 {
@@ -2787,6 +2891,7 @@ static void _process_line(char* line)
   else if (!strcmp(cmd, "jetirx")) _cmd_jetirx(args);
   else if (!strcmp(cmd, "edscan")) _cmd_edscan(args);
   else if (!strcmp(cmd, "rssiscan")) _cmd_rssiscan(args);
+  else if (!strcmp(cmd, "rssitrace")) _cmd_rssitrace(args);
   else if (!strcmp(cmd, "fasstest")) _cmd_fasstest(args);
   else if (!strcmp(cmd, "ftrx")) _cmd_ftrx(args);
   else if (!bench_port_command(cmd, args)) _printf("@err unknown command %s\r\n", cmd);
@@ -2852,9 +2957,18 @@ static void _run_rx()
     return;
   }
 
-  // RX ends on errors (e.g. queue overflow): restart it
+  // RX ends on errors (e.g. queue overflow), and after each capture with
+  // carrier sense (rxraw with a level): restart it, after taking a packet
+  // that came since (the restart clears the queue)
   if (!_sx && !radio_rx_active()) {
-    _stat_err++;
+    if (_rx_raw && _rx_raw_min != RADIO_RSSI_NONE) {
+      while (_radio_receive(&pkt)) {
+        _stat_rx++;
+        _report_packet(&pkt);
+      }
+    } else {
+      _stat_err++;
+    }
     if (!_rx_start()) {
       _job = JOB_IDLE;
       _report_radio_error("rx restart");
