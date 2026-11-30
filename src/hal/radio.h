@@ -121,6 +121,15 @@ radio_status_t radio_rx_start_var(uint8_t hdr_len, uint16_t max_len, radio_len_f
 radio_status_t radio_rx_start_var_once(uint8_t hdr_len, uint16_t max_len,
                                        radio_len_fn_t len_fn, void* ctx);
 
+// Raw capture started by energy: the RF core waits until the RSSI is at or
+// above rssi_dbm (carrier sense), then receives one packet of len bytes (as
+// radio_rx_start(): its sync word, then len bytes) and ends (radio_rx_active()
+// false): call again for the next. For preamble-less systems, with a short
+// sync word: the capture starts with the burst (the RSSI reading is frozen at
+// the sync inside a capture, so a burst coming during a capture that started
+// on noise can't be told). CC26xx proprietary PHYs only, else RADIO_ERR_PARAM
+radio_status_t radio_rx_start_cs(uint16_t len, int8_t rssi_dbm);
+
 // Send one packet, then receive one packet of rx_len bytes with the rx_sync
 // sync word (e.g. an acknowledgment). RX starts right after TX (chained RF core
 // commands) and lasts window_us. Returns RADIO_NO_PACKET if nothing was received.

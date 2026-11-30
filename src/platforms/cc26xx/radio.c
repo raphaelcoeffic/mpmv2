@@ -100,6 +100,15 @@ static uint16_t _var_pkt_len;  // the current packet's length (CMD_PROP_SET_LEN)
 static int8_t _var_rssi;
 static bool _var_stalled;
 static bool _var_once;  // radio_rx_start_var_once(): ends after a packet
+// radio_rx_start_cs(): carrier sense, then one packet (not in the CC26x0
+// headers)
+#ifdef CMD_PROP_CS
+#define RADIO_CS 1
+static rfc_CMD_PROP_CS_t _cs;
+#else
+#define RADIO_CS 0
+#endif
+static bool _cs_on;
 static uint16_t _var_len[RX_ENTRIES];
 static volatile bool _var_ready[RX_ENTRIES];
 #define VAR_IRQS (IRQ_RX_N_DATA_WRITTEN | IRQ_LAST_COMMAND_DONE)
@@ -650,6 +659,7 @@ static void _init_ieee_rx()
 
 static void _init_rx(uint32_t sync_word, uint32_t sync_alt, uint16_t len, bool repeat)
 {
+  _cs_on = false;
   _init_rx_queue(len);
   _rx_repeat = repeat;
   _var = false;
@@ -729,6 +739,54 @@ radio_status_t radio_rx_start(uint16_t len)
   }
   _rx_running = true;
   return _wait_rx_active();
+}
+
+radio_status_t radio_rx_start_cs(uint16_t len, int8_t rssi_dbm)
+{
+#if !RADIO_CS
+  (void)len;
+  (void)rssi_dbm;
+  return RADIO_ERR_PARAM;
+#else
+  if (!_powered || _ieee || _ble) return RADIO_ERR_PARAM;
+  if (len == 0 || len > RADIO_MAX_PKT_LEN) return RADIO_ERR_PARAM;
+
+  radio_tx_wait();
+  radio_rx_stop();
+  _init_rx(_rx_sync, _rx_sync_alt, len, false);
+
+  // Carrier sense until the RSSI is at or above rssi_dbm (two readings in a
+  // row), then the RX command (result TRUE = busy: on to the next command)
+  memset(&_cs, 0, sizeof(_cs));
+  _cs.commandNo = CMD_PROP_CS;
+  _cs.startTrigger.triggerType = TRIG_NOW;
+  _cs.condition.rule = COND_STOP_ON_FALSE;
+  _cs.pNextOp = _rx_op;
+  _cs.csConf.bEnaRssi = 1;
+  _cs.csConf.busyOp = 1;  // end on busy
+  _cs.csConf.idleOp = 0;  // keep sensing while idle
+  _cs.rssiThr = rssi_dbm;
+  _cs.numRssiIdle = 1;
+  _cs.numRssiBusy = 2;
+  _cs.csEndTrigger.triggerType = TRIG_NEVER;
+  _cs_on = true;
+
+  _rx_op->status = IDLE;
+  _cs.status = IDLE;
+  uint32_t cmdsta = RFCDoorbellSendTo((uint32_t)&_cs);
+  if ((cmdsta & 0xFF) != CMDSTA_Done) {
+    _cs_on = false;
+    _last_status = cmdsta;
+    return RADIO_ERR_CMD;
+  }
+  _rx_running = true;
+  uint32_t timeout = micros() + CMD_TIMEOUT_US;
+  while (RF_STATUS(&_cs) < ACTIVE) {
+    if (micros_after(timeout)) return RADIO_ERR_TIMEOUT;
+  }
+  _last_status = RF_STATUS(&_cs);
+  return _last_status == ACTIVE || _cmd_done(_last_status) ? RADIO_OK : RADIO_ERR_CMD;
+#endif
 }
 
 static radio_status_t _rx_start_var(uint8_t hdr_len, uint16_t max_len, radio_len_fn_t len_fn,
@@ -821,17 +879,33 @@ radio_status_t radio_send_rx(const uint8_t* data, uint16_t len, uint32_t rx_sync
   return radio_receive(pkt) ? RADIO_OK : RADIO_NO_PACKET;
 }
 
+// radio_rx_start_cs(): the RX command only runs after the carrier sense
+// (else it stays IDLE)
+static bool _rx_chain_done()
+{
+#if RADIO_CS
+  if (!_cs_on) return _cmd_done(RF_STATUS(_rx_op));
+  uint16_t cs = RF_STATUS(&_cs);
+  if (!_cmd_done(cs)) return false;
+  // Busy: the RX command comes next (IDLE until the RF core starts it)
+  return cs != PROP_DONE_BUSY || _cmd_done(RF_STATUS(_rx_op));
+#else
+  return _cmd_done(RF_STATUS(_rx_op));
+#endif
+}
+
 void radio_rx_stop()
 {
   if (!_powered || !_rx_running) return;
   IntDisable(INT_RFC_CPE_0);
   _rx_running = false;
-  if (!_cmd_done(RF_STATUS(_rx_op))) {
+  if (!_rx_chain_done()) {
     RFCDoorbellSendTo(CMDR_DIR_CMD(CMD_ABORT));
     uint32_t timeout = micros() + CMD_TIMEOUT_US;
-    while (!_cmd_done(RF_STATUS(_rx_op)) && micros_before(timeout)) {
+    while (!_rx_chain_done() && micros_before(timeout)) {
     }
   }
+  _cs_on = false;
   // A packet that ended before the abort
   if (_var && !_var_stalled) _var_done(false);
   IntEnable(INT_RFC_CPE_0);
@@ -842,7 +916,9 @@ void radio_poll() {}
 // Variable length RX: between two packets, or stalled, the command is done
 bool radio_rx_active()
 {
-  return _powered && _rx_running && (_var || RF_STATUS(_rx_op) == ACTIVE);
+  if (!_powered || !_rx_running) return false;
+  if (_cs_on) return !_rx_chain_done();  // sensing, or the capture after it
+  return _var || RF_STATUS(_rx_op) == ACTIVE;
 }
 
 // RAT time to micros(): both run from the HF clock, read together

@@ -357,6 +357,13 @@ radio_status_t radio_rx_start_var(uint8_t hdr_len, uint16_t max_len, radio_len_f
   return RADIO_OK;
 }
 
+radio_status_t radio_rx_start_cs(uint16_t len, int8_t rssi_dbm)
+{
+  (void)len;
+  (void)rssi_dbm;
+  return RADIO_ERR_PARAM;  // not ported (CC27xx carrier sense)
+}
+
 radio_status_t radio_rx_start_var_once(uint8_t hdr_len, uint16_t max_len,
                                        radio_len_fn_t len_fn, void* ctx)
 {
