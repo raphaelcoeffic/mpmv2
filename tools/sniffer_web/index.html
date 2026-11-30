@@ -19,7 +19,7 @@
   Mini-Z Evo that protocol?). Sanwa / Airtronics FHSS (Cypress DSSS: CYRF6936,
   or WirelessUSB LS / LR without preamble in FHSS-1; protocol unknown):
   rssiscan surveys with the transmitter off and on, then on the channel the
-  transmitter added (quiet ones first) rssitrace (burst times) and rxraw 1400 65
+  transmitter added (quiet ones first) rssitrace (burst times) and rxraw 1400 55
   (each capture started by carrier sense) after 1-byte sync word pairs in turn,
   with timed prompts (one stick or switch at a time, "@mark" lines), a sweep
   over every channel (hop order), a bind; for doc/sanwa/tools/fhss1/ (and
@@ -36,7 +36,8 @@
   Others: the "@ok" answers to preset, ch and rx, the "@rx ..." lines and
   "@ok stop ...". T-FHSS ch is the channel n = 1..31 it starts on (follow=0:
   stays on), the others the bench ch. Sanwa: "@rssi ..." lines (surveys) or
-  "@burst ...", "@end rssitrace ..." and "@raw ..." lines, an "@ok sync=..
+  "@burst ...", "@end rssitrace ..." and "@raw ..." lines (only those at -50
+  dBm or above at the sync, "@dropped <n> ..." counts the others), an "@ok sync=..
   alt=.." and "@ok stop ..." per sync word pair (and "@ok ch=.." per channel
   in the sweep, ch=0-82), "@mark <ms since the start> <prompt>" lines.
 -->
@@ -201,7 +202,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "11";
+const PAGE_VERSION = "12";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -241,7 +242,7 @@ const KYOSHO_BIND_CH = 13, KYOSHO_BIND_CH2 = 140;
 // RDS 8000, 2026-11-29) sends no CYRF preamble: WirelessUSB LS / LR, PN coded
 // bits only, 64 chips a bit from the DSM code table (doc/sanwa/README.md), on
 // each channel once per 1.21 s hop cycle for 10.4 ms. So each capture starts
-// on energy (rxraw 1400 65: RF core carrier sense at -65 dBm, then 1400 bytes
+// on energy (rxraw 1400 55: RF core carrier sense at -55 dBm, then 1400 bytes
 // = 11.2 ms, the whole hop) after a 1-byte sync word, which must occur in the
 // chips: two pairs in turn, one hop cycle each (84 fd and 83 fa: 37 of the 41
 // DSM codes each, all together). Single-channel steps: rssitrace first (2 s,
@@ -249,7 +250,7 @@ const KYOSHO_BIND_CH = 13, KYOSHO_BIND_CH2 = 140;
 // (the hop order and the code of each channel); the positions step logs the
 // prompts it shows as "@mark <ms> <text>" lines
 const SANWA_SCAN = "rssiscan 0 82 150", SANWA_CH = [20, 45, 70];
-const SANWA_SYNCS = ["84 fd", "83 fa"], SANWA_RAW = "rxraw 1400 65", SANWA_HOP_S = 1.3;
+const SANWA_SYNCS = ["84 fd", "83 fa"], SANWA_RAW = "rxraw 1400 55", SANWA_HOP_S = 1.3;
 const SANWA_SWEEP = Array.from({ length: 83 }, (_, i) => i);
 const SANWA_HOLD_S = 7;
 const SANWA_PROMPTS = [
@@ -291,6 +292,13 @@ const SANWA_PHASES = (step) => {
       blocking: true },
     ...sanwaRaw([], step.secs - 3),
   ];
+};
+// Dave's RDS 8000 (page 10): its own hops at -40..-15 dBm at the sync, noise
+// mostly below -60, neighbour channels' hops -75..-50
+const SANWA_KEEP_DBM = -50;
+const sanwaLevel = (line) => {
+  const m = line.match(/ rssi=(-?\d+)/);
+  return m ? Number(m[1]) : 0;
 };
 let sanwaSurvey = { off: null, on: null };
 function rssiBusy(lines) {
@@ -402,6 +410,10 @@ const SYSTEMS = {
     cmds: (step) => ["preset dsm", "sync cccccc", SANWA_SCAN],  // surveys
     phases: SANWA_PHASES,
     packet: "@raw ", count: "none",
+    // Captures whose level at the sync is below SANWA_KEEP_DBM are left out:
+    // noise or a neighbour channel's hop (file size: forum upload limits)
+    keep: (line) => !line.startsWith("@raw ") || sanwaLevel(line) >= SANWA_KEEP_DBM,
+    keepWhat: `@raw below ${SANWA_KEEP_DBM} dBm`,
     modes: ["FHSS-1", "FHSS-2", "FHSS-3", "FHSS-4T", "FH4 / FH4T", "FH5", "Other (write it in the note)",
             "Don't know"],
     steps: [
@@ -1047,7 +1059,12 @@ async function record(step, index, li) {
     live.className = "live status" + (recent.length ? " ok" : "");
   };
   let phaseWait = null, tracing = false;  // Sanwa phases: the event a phase waits for
+  let dropped = 0;  // lines the system's keep() left out (Sanwa: weak captures)
   bench.onEvent = (line) => {
+    if (sys.keep && !step.survey && !sys.keep(line)) {
+      dropped++;
+      return;
+    }
     rec.lines.push(line);
     if (phaseWait && line.startsWith(phaseWait.prefix)) {
       phaseWait.resolve();
@@ -1089,6 +1106,7 @@ async function record(step, index, li) {
       stopped = true;
       clearTimeout(timer);
       clearTimeout(promptTimer);
+      if (dropped) rec.lines.push(`@dropped ${dropped} ${sys.keepWhat || ""}`.trim());
       if (step.prompts) promptEl.textContent = "";
       if (oneCh) {
         if (tracing) {  // a blocking command: a newline ends it
