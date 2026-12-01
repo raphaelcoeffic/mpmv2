@@ -1093,9 +1093,11 @@ async function record(step, index, li) {
   };
   let phaseWait = null, tracing = false;  // Sanwa phases: the event a phase waits for
   let restarted = false;  // the stick restarted: the next phase sets it up again
+  let restarts = 0;
   bench.onRestart = (reason) => {
     rec.lines.push(`@restart reset=${reason}`);
     restarted = true;
+    restarts++;
   };
   let dropped = 0;  // lines the system's keep() left out (Sanwa: weak captures)
   bench.onEvent = (line) => {
@@ -1218,15 +1220,21 @@ async function record(step, index, li) {
   try {
     if (phases) {
       // The first phase's commands here (errors shown), the rest in the background
+      let r0 = restarts;  // restarts before the current phase
       let { end } = await startPhase(phases[0]);
       (async () => {
-        let failed = 0;
-        for (const ph of phases.slice(1)) {
+        let failed = 0, i = 0, rerun = -1;
+        while (true) {
           await end;
           tracing = false;
           if (stopped) return;
+          // A restart during phase i lost its captures (half the codes sync
+          // with one pair only): phase i once more, else the next one
+          if (restarts > r0 && rerun !== i) rerun = i;
+          else if (++i >= phases.length) break;
+          r0 = restarts;
           try {
-            ({ end } = await startPhase(ph));
+            ({ end } = await startPhase(phases[i]));
             failed = 0;
           } catch (e) {
             rec.lines.push("@err " + e.message);
