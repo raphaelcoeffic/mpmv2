@@ -202,7 +202,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "12";
+const PAGE_VERSION = "13";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -246,12 +246,15 @@ const KYOSHO_BIND_CH = 13, KYOSHO_BIND_CH2 = 140;
 // = 11.2 ms, the whole hop) after a 1-byte sync word, which must occur in the
 // chips: two pairs in turn, one hop cycle each (84 fd and 83 fa: 37 of the 41
 // DSM codes each, all together). Single-channel steps: rssitrace first (2 s,
-// burst times, t0= on the @raw time base). The sweep goes over every channel
-// (the hop order and the code of each channel); the positions step logs the
-// prompts it shows as "@mark <ms> <text>" lines
+// burst times, t0= on the @raw time base). The sweep goes over channels 5-75:
+// rssitrace for one hop cycle (the time of the channel's hop: the hop order,
+// one 10.4 ms frame every 23.7 ms, 51 hops a cycle, page 12 recordings), then
+// raw captures for one cycle (the channel's code), the sync pairs in turn
+// from channel to channel; the positions step logs the prompts it shows as
+// "@mark <ms> <text>" lines
 const SANWA_SCAN = "rssiscan 0 82 150", SANWA_CH = [20, 45, 70];
 const SANWA_SYNCS = ["84 fd", "83 fa"], SANWA_RAW = "rxraw 1400 55", SANWA_HOP_S = 1.3;
-const SANWA_SWEEP = Array.from({ length: 83 }, (_, i) => i);
+const SANWA_SWEEP = Array.from({ length: 71 }, (_, i) => 5 + i), SANWA_TRACE_S = 1.3;
 const SANWA_HOLD_S = 7;
 const SANWA_PROMPTS = [
   "All sticks centred, switches and knobs in their usual position",
@@ -282,10 +285,12 @@ const sanwaRaw = (first, secs) => Array.from({ length: Math.max(1, Math.round(se
                secs: SANWA_HOP_S }));
 const SANWA_PHASES = (step) => {
   if (step.sweep) {
-    // every channel, one hop cycle per sync pair
-    return SANWA_SWEEP.flatMap((ch, i) => SANWA_SYNCS.map((w, k) => ({
-      cmds: [...(i || k ? ["stop"] : ["preset dsm"]), ...(k ? [] : [`ch ${ch}`]), `sync ${w}`, SANWA_RAW],
-      secs: SANWA_HOP_S })));
+    // each channel: its hop time (rssitrace), then raw captures, one hop cycle each
+    return SANWA_SWEEP.flatMap((ch, i) => [
+      { cmds: [...(i ? ["stop"] : ["preset dsm"]), `ch ${ch}`, `rssitrace ${SANWA_TRACE_S * 1000} 65`],
+        until: "@end rssitrace", secs: SANWA_TRACE_S + 1, blocking: true },
+      { cmds: [`sync ${SANWA_SYNCS[i % SANWA_SYNCS.length]}`, SANWA_RAW], secs: SANWA_HOP_S },
+    ]);
   }
   return [
     { cmds: ["preset dsm", `ch ${step.ch}`, "rssitrace 2000 65"], until: "@end rssitrace", secs: 3,
@@ -295,7 +300,7 @@ const SANWA_PHASES = (step) => {
 };
 // Dave's RDS 8000 (page 10): its own hops at -40..-15 dBm at the sync, noise
 // mostly below -60, neighbour channels' hops -75..-50
-const SANWA_KEEP_DBM = -50;
+const SANWA_KEEP_DBM = -50, SANWA_BURST_US = 5000;
 const sanwaLevel = (line) => {
   const m = line.match(/ rssi=(-?\d+)/);
   return m ? Number(m[1]) : 0;
@@ -411,9 +416,11 @@ const SYSTEMS = {
     phases: SANWA_PHASES,
     packet: "@raw ", count: "none",
     // Captures whose level at the sync is below SANWA_KEEP_DBM are left out:
-    // noise or a neighbour channel's hop (file size: forum upload limits)
-    keep: (line) => !line.startsWith("@raw ") || sanwaLevel(line) >= SANWA_KEEP_DBM,
-    keepWhat: `@raw below ${SANWA_KEEP_DBM} dBm`,
+    // noise or a neighbour channel's hop (file size: forum upload limits);
+    // rssitrace bursts shorter than a hop too (Wi-Fi)
+    keep: (line) => line.startsWith("@raw ") ? sanwaLevel(line) >= SANWA_KEEP_DBM
+      : !line.startsWith("@burst ") || Number(line.split(" ")[2]) >= SANWA_BURST_US,
+    keepWhat: `@raw below ${SANWA_KEEP_DBM} dBm or @burst under ${SANWA_BURST_US} us`,
     modes: ["FHSS-1", "FHSS-2", "FHSS-3", "FHSS-4T", "FH4 / FH4T", "FH5", "Other (write it in the note)",
             "Don't know"],
     steps: [
@@ -424,9 +431,9 @@ const SYSTEMS = {
       { title: "Sticks and switches, one at a time", secs: 3 + SANWA_PROMPTS.length * SANWA_HOLD_S,
         ch: () => sanwaCh(0), prompts: SANWA_PROMPTS.map((t) => [SANWA_HOLD_S, t]),
         what: "Follow the instructions that appear here, large, every " + SANWA_HOLD_S + " seconds: one stick or switch at a time, held at its end until the next one. Keep the transmitter where it was for the survey." },
-      { title: "Band sweep, hands off", secs: Math.ceil(SANWA_SWEEP.length * SANWA_SYNCS.length * SANWA_HOP_S * 1.4),
-        ch: "0-82", sweep: true, endWithPhases: true,
-        what: "About 4 to 5 minutes. Transmitter on, sticks centred, don't touch it and don't switch it off: the stick listens to every channel in turn, to learn the order the transmitter hops in." },
+      { title: "Band sweep, hands off", secs: Math.ceil(SANWA_SWEEP.length * (SANWA_TRACE_S + SANWA_HOP_S) * 1.5),
+        ch: "5-75", sweep: true, endWithPhases: true,
+        what: "About 4 minutes. Transmitter on, sticks centred, don't touch it and don't switch it off: the stick listens to every channel in turn, to learn the order the transmitter hops in." },
       { title: "Link (bind) a receiver (optional)", secs: 40, ch: () => sanwaCh(0),
         what: "Only if you have a receiver: link (bind) it as its manual says, close to the transmitter. Skip this step if you have none." },
     ],
@@ -1150,7 +1157,17 @@ async function record(step, index, li) {
     tracing = !!ph.blocking;
     for (const c of ph.cmds) {
       if (stopped) break;
-      rec.lines.push("@ok " + (await benchCmd(c)));
+      let r;
+      try {
+        r = await benchCmd(c);
+      } catch (e) {
+        // An answer lost now and then (Dave's page 12 recordings, Windows):
+        // once more, then the phase is given up (the next one tries again)
+        if (!/^no answer/.test(e.message)) throw e;
+        rec.lines.push(`@err ${e.message}, again`);
+        r = await benchCmd(c, 3000);
+      }
+      rec.lines.push("@ok " + r);
     }
     const timeUp = sleep(ph.secs * 1000);
     return { end: done ? Promise.race([done, timeUp]) : timeUp };
@@ -1160,11 +1177,19 @@ async function record(step, index, li) {
       // The first phase's commands here (errors shown), the rest in the background
       let { end } = await startPhase(phases[0]);
       (async () => {
+        let failed = 0;
         for (const ph of phases.slice(1)) {
           await end;
           tracing = false;
           if (stopped) return;
-          ({ end } = await startPhase(ph));
+          try {
+            ({ end } = await startPhase(ph));
+            failed = 0;
+          } catch (e) {
+            rec.lines.push("@err " + e.message);
+            if (++failed >= 3) throw new Error("the stick stopped answering");
+            end = sleep(200);
+          }
         }
         // The sweep ends with its last channel (secs is only an upper bound)
         if (step.endWithPhases) {
