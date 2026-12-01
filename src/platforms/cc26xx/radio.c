@@ -76,6 +76,12 @@ static dataQueue_t _rx_queue;
 static uint8_t _rx_next;
 static uint16_t _rx_len;
 static bool _rx_repeat;
+// Fixed length RX: the modem's estimate read per packet (packets up to
+// FOFF_MAX_LEN, the ones reported with it). Not for long raw captures
+// (rxraw, rssitrace): nothing reports it, and a read as the command ends
+// hangs the bus (rf_chip_foff()'s clock check, then the read)
+#define FOFF_MAX_LEN 255
+static bool _rx_foff_on;
 // Variable length RX (radio_rx_start_var()): one packet per RX command, in a
 // partial read entry (_var_cur). The RF core interrupts after the first
 // _var_hdr_len bytes, _var_len_fn() gives the length (CMD_PROP_SET_LEN), and
@@ -322,7 +328,8 @@ static void _cpe0_isr()
   for (int i = 0; i < RX_ENTRIES; i++)
     if (ENTRY_STATUS((rfc_dataEntryGeneral_t*)_rx_entries[i]) != DATA_ENTRY_FINISHED) free++;
   int16_t foff = FOFF_NONE;
-  if (_rx_running && _rx_repeat && free && RF_STATUS(_rx_op) == ACTIVE) foff = rf_chip_foff();
+  if (_rx_foff_on && _rx_running && _rx_repeat && free && RF_STATUS(_rx_op) == ACTIVE)
+    foff = rf_chip_foff();
 
   for (int i = 0; i < RX_ENTRIES; i++) {
     if (ENTRY_STATUS((rfc_dataEntryGeneral_t*)_rx_entries[i]) == DATA_ENTRY_FINISHED &&
@@ -662,6 +669,7 @@ static void _init_rx(uint32_t sync_word, uint32_t sync_alt, uint16_t len, bool r
   _cs_on = false;
   _init_rx_queue(len);
   _rx_repeat = repeat;
+  _rx_foff_on = len <= FOFF_MAX_LEN;
   _var = false;
   memset(&_rx_out, 0, sizeof(_rx_out));
   HWREG(RFC_DBELL_BASE + RFC_DBELL_O_RFCPEIEN) = IRQ_RX_ENTRY_DONE;
