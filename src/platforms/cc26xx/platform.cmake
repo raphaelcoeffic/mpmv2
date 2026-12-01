@@ -21,10 +21,11 @@ else()
     message(FATAL_ERROR "cc26xx_chip=${cc26xx_chip}: cc26x2 or cc26x0")
 endif()
 
-# radio.h alone, and with timer.h and uart.h
+# radio.h alone, and with timer.h, uart.h and watchdog.h
 set(cc26xx_radio_sources radio.c rf_${cc26xx_chip}.c)
 list(TRANSFORM cc26xx_radio_sources PREPEND ${platform_dir}/)
-set(cc26xx_hal_sources ${cc26xx_radio_sources} ${platform_dir}/timer.c ${platform_dir}/uart.c)
+set(cc26xx_hal_sources ${cc26xx_radio_sources} ${platform_dir}/timer.c ${platform_dir}/uart.c
+    ${platform_dir}/watchdog.c)
 
 # Radio timing (src/CMakeLists.txt)
 set_source_files_properties(${cc26xx_radio_sources} ${platform_dir}/timer.c

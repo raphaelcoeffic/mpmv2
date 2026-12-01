@@ -9,6 +9,7 @@
 #include "fasst_frame.h"
 #include "radio.h"
 #include "timer.h"
+#include "watchdog.h"
 
 static uint8_t _chips[FASST_CHIPS_LEN];
 
@@ -39,6 +40,7 @@ void fasst_run(const fasst_cfg_t* cfg, fasst_print_t print)
   int sweep_dir = 16;
   uint32_t t = micros() + 2000;
   for (uint32_t n = 0; n < frames; n++) {
+    watchdog_feed();  // no host stop: up to 600 s
     if (radio_set_frequency_start(fasst_freq_khz(k)) != RADIO_OK) errors++;
 
     if (cfg->sweep && n % cfg->sweep == 0) {
@@ -163,6 +165,7 @@ void fasstest_run(const fasstest_cfg_t* cfg, fasst_print_t print)
   uint8_t rx_id[4];
   memcpy(rx_id, cfg->rx, sizeof(rx_id));
   for (uint32_t n = 0; n < link_frames && !replies; n++, t += FASSTEST_FRAME_US) {
+    watchdog_feed();
     uint32_t i = n % FASSTEST_LINK_EVERY;
     if (i % FASSTEST_LINK_GAP || i / FASSTEST_LINK_GAP >= FASSTEST_LINK_CHANNELS) continue;
     uint8_t lc = FASSTEST_LINK_CHANNEL(i / FASSTEST_LINK_GAP);
@@ -202,6 +205,7 @@ void fasstest_run(const fasstest_cfg_t* cfg, fasst_print_t print)
   uint32_t requests = 0, tele = 0, tele_bad = 0, rx_us = BIT_US(&rx, _rx_bits(&rx));
   uint8_t page = 0;
   for (uint32_t n = 0; n < frames; n++) {
+    watchdog_feed();
     uint8_t c = fasstest_channel(set, row, n % FASSTEST_HOPS), req = 0;
     if (cfg->pages && n % FASSTEST_TELE_HOPS == 0 && n + 1 < frames) {
       while (!(cfg->pages >> page & 1)) page = (page + 1) % FASSTEST_PAGES;

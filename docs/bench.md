@@ -559,6 +559,11 @@ lines are debug output and are ignored by the host.
 
 Received packets: `@rx <time_us> <channel> <hex> [crc=ok|bad] [...]`.
 
+At start: `# mpm-v2 bench ready reset=<power|pin|system|...>`. On the CC26xx
+a watchdog resets the chip 2 to 4 s after the main loop or a blocking command
+stops running (a stuck radio or bus): a host sees that line in the middle of a
+run (`reset=system`), and its settings are gone.
+
 ### MPM commands
 
 | Command | Description |
@@ -578,6 +583,7 @@ Received packets: `@rx <time_us> <channel> <hex> [crc=ok|bad] [...]`.
 | `seq <idx>` | `txp` puts an 8 bit counter at byte `idx` of the packet, `255` = off |
 | `rx [len]` | Receive continuously, see below |
 | `stop` | Stop the current job: `@ok stop tx=<n> rx=<n> err=<n>` |
+| `hang` | Spin without feeding the watchdog (its test): `@ok hang`, then `# mpm-v2 bench ready reset=system` (CC26xx) |
 | `chan <i> <value>` | Channel value 0..2047 (1024 = center) used by `proto` (CH5 to CH12 switches updated too) |
 | `id [value]` | Module id used by `proto` (`MProtocol_id_master`), as the CC2652's to compare a port: `@ok id=<hex>` |
 | `cyrfid [hex]` | CYRF6936 MFG ID used by DSM (6 bytes, RAM only: the EEPROM copy and its binds stay), none: the chip's again. `@ok cyrfid=<hex>` |

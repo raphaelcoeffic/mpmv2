@@ -16,6 +16,7 @@
 #include "sx1281.h"
 #include "timer.h"
 #include "uart.h"
+#include "watchdog.h"
 
 // Commands (one per line, numbers in decimal or 0x hex):
 //
@@ -132,6 +133,9 @@
 //                                us windows> max=<dBm>, then @end rssiscan (systems
 //                                not known yet: which channels, how busy)
 //   stop                         stop the current job
+//   hang                         spin without feeding the watchdog (its test:
+//                                "# mpm-v2 bench ready reset=system" a few
+//                                seconds later where there is one, CC26xx)
 //   sched <period_us> [n]        alarm chain on absolute deadlines (previous +
 //                                period, timer_set_alarm()), n alarms (default
 //                                100): @timing sched_late, callback start after
@@ -153,6 +157,7 @@
 //         @ev txdone <n>
 
 #define BENCH_BAUDRATE 921600
+#define BENCH_WATCHDOG_MS 2000
 #define LINE_MAX_LEN 1400  // txraw: up to 640 bytes in hex
 #define SEQ_OFF 255
 // TI specifies 2360 to 2500 MHz, Redpine hops up to 2502 MHz
@@ -586,6 +591,7 @@ typedef struct {
 
 static void _tstat_add(tstat_t* s, uint32_t from, uint32_t to)
 {
+  watchdog_feed();  // timing: up to 1000 rounds a measurement
   if (from == TIMING_NONE || to == TIMING_NONE) {
     s->missed++;
     return;
@@ -666,6 +672,7 @@ static void _cmd_sched(char* args)
   timer_set_alarm(_sched_at, _sched_alarm);
   uint32_t timeout = millis() + (uint32_t)((uint64_t)n * period / 1000) + 1000;
   while (_sched_left && millis_before(timeout)) {
+    watchdog_feed();
     if (_job == JOB_RX) _run_rx();
   }
   timer_cancel_alarm();
@@ -699,8 +706,9 @@ static void _print_chip()
 // 3 = tfhssrx air (T-FHSS Air), 4 = tfhssrx follows a Surface bind, 5 = and
 // hears its reply on the next list channel, 6 = rssiscan (Sanwa survey), 7 = rxraw
 // carrier sense level, rssitrace, sync alt word (preamble-less WirelessUSB LS/LR),
-// 8 = rxraw up to 1400 bytes (CC2652), rssitrace t0=
-#define BENCH_SNIFFER_VERSION 8
+// 8 = rxraw up to 1400 bytes (CC2652), rssitrace t0=, 9 = watchdog (CC26xx),
+// "# mpm-v2 bench ready reset=<reason>" after a reset
+#define BENCH_SNIFFER_VERSION 9
 
 static void _cmd_info()
 {
@@ -1770,7 +1778,12 @@ static void _cmd_fasstest(char* args)
 }
 
 // A newline from the host ends a blocking run (the byte taken)
-static bool _host_stop() { return uart_rx_fifo_available(UART0) && uart_get_char(UART0) == '\n'; }
+// The blocking runs call it in their loops: the watchdog fed there too
+static bool _host_stop()
+{
+  watchdog_feed();
+  return uart_rx_fifo_available(UART0) && uart_get_char(UART0) == '\n';
+}
 
 // Futaba S-FHSS TX, blocking (preset sfhss, then back to it): per 6.8 ms
 // hop on channel n (CHANNR 6 n + 16) two 13-byte packets 1.6 ms apart,
@@ -2897,6 +2910,11 @@ static void _process_line(char* line)
   else if (!strcmp(cmd, "rssitrace")) _cmd_rssitrace(args);
   else if (!strcmp(cmd, "fasstest")) _cmd_fasstest(args);
   else if (!strcmp(cmd, "ftrx")) _cmd_ftrx(args);
+  else if (!strcmp(cmd, "hang")) {
+    _print("@ok hang\r\n");
+    while (true) {
+    }
+  }
   else if (!bench_port_command(cmd, args)) _printf("@err unknown command %s\r\n", cmd);
 }
 
@@ -2991,9 +3009,16 @@ void bench_loop()
   };
   uart_init(UART0, &dev);
   _frame_ok = frame_init(&_frame);
-  _print("\r\n# mpm-v2 bench ready\r\n");
+  // The reset reason: the host sees a restart in the middle of a run (a
+  // watchdog reset: "system")
+  _printf("\r\n# mpm-v2 bench ready reset=%s\r\n", reset_reason());
+  // A stuck radio or bus (the sniffer page's Sanwa recordings, 2026-12-01):
+  // a reset after BENCH_WATCHDOG_MS without the main loop or a blocking run
+  // (_host_stop()) feeding it
+  watchdog_start(BENCH_WATCHDOG_MS);
 
   while (true) {
+    watchdog_feed();
     _poll_uart();
     _led_poll();
 
