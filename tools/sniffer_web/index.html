@@ -41,7 +41,8 @@
   alt=.." and "@ok stop ..." per sync word pair (and "@ok ch=.." per channel
   in the sweep, ch=0-82), "@mark <ms since the start> <prompt>" lines.
   "@restart reset=<reason>": the stick restarted (its watchdog), the next
-  phase sets it up again.
+  phase sets it up again. "@serial <error>": a serial read error (buffer
+  overrun, framing...) the page got over, a line lost.
 -->
 <style>
 :root {
@@ -204,7 +205,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "14";
+const PAGE_VERSION = "15";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -479,12 +480,14 @@ class Link {
     this.len = 0;
     this.wake = null;
     this.onLine = null;
+    this.onError = null;  // a read error the link got over (its name)
     this.text = "";
+    this.skipLine = false;
     this.isOpen = false;
   }
 
   async open(baudRate) {
-    await this.port.open({ baudRate, bufferSize: 1 << 16 });
+    await this.port.open({ baudRate, bufferSize: 1 << 20 });
     this.isOpen = true;
     this.reader = this.port.readable.getReader();
     this.writer = this.port.writable.getWriter();
@@ -506,26 +509,42 @@ class Link {
 
   async _loop() {
     const dec = new TextDecoder();
-    try {
-      for (;;) {
-        const { value, done } = await this.reader.read();
-        if (done) break;
-        if (this.onLine) {
-          this.text += dec.decode(value, { stream: true });
-          let i;
-          while ((i = this.text.indexOf("\n")) >= 0) {
-            const line = this.text.slice(0, i).trim();
-            this.text = this.text.slice(i + 1);
-            if (line) this.onLine(line);
+    while (this.isOpen) {
+      try {
+        for (;;) {
+          const { value, done } = await this.reader.read();
+          if (done) break;
+          if (this.onLine) {
+            this.text += dec.decode(value, { stream: true });
+            let i;
+            while ((i = this.text.indexOf("\n")) >= 0) {
+              const line = this.text.slice(0, i).trim();
+              this.text = this.text.slice(i + 1);
+              if (this.skipLine) this.skipLine = false;  // its start was lost
+              else if (line) this.onLine(line);
+            }
+          } else {
+            this.chunks.push(value);
+            this.len += value.length;
+            this._wake();
           }
-        } else {
-          this.chunks.push(value);
-          this.len += value.length;
-          this._wake();
         }
+        break;
+      } catch (e) {
+        // A buffer overrun, framing, parity or break error ends the read
+        // stream, not the port: a new one, else the page goes deaf to a stick
+        // that still answers (Dave's 2026-12-01 recordings, Windows)
+        if (!this.isOpen || !this.port.readable ||
+            !/^(BufferOverrun|Framing|Parity|Break)Error$/.test(e.name)) {
+          this.error = e;
+          break;
+        }
+        try { this.reader.releaseLock(); } catch (e2) {}
+        this.reader = this.port.readable.getReader();
+        this.text = "";
+        this.skipLine = true;
+        if (this.onError) this.onError(e.name);
       }
-    } catch (e) {
-      this.error = e;
     }
     this._wake();
   }
@@ -753,6 +772,7 @@ async function openBench() {
   await closeLink();
   link = new Link(port);
   link.onLine = benchLine;
+  link.onError = (name) => { if (bench.onSerialError) bench.onSerialError(name); };
   await link.open(BENCH_BAUD);
   mode = "bench";
   await link.signals({ dataTerminalReady: false, requestToSend: false });
@@ -1099,6 +1119,8 @@ async function record(step, index, li) {
     restarted = true;
     restarts++;
   };
+  // A read error the link got over: a line lost, maybe a command's answer
+  bench.onSerialError = (name) => rec.lines.push(`@serial ${name}`);
   let dropped = 0;  // lines the system's keep() left out (Sanwa: weak captures)
   bench.onEvent = (line) => {
     if (sys.keep && !step.survey && !sys.keep(line, step)) {
@@ -1161,6 +1183,7 @@ async function record(step, index, li) {
       clearInterval(tick);
       bench.onEvent = null;
       bench.onRestart = null;
+      bench.onSerialError = null;
       running = null;
       // Keep the latest take of each step
       const old = recordings.findIndex((r) => r.li === li);
@@ -1257,6 +1280,7 @@ async function record(step, index, li) {
     clearInterval(tick);
     bench.onEvent = null;
     bench.onRestart = null;
+    bench.onSerialError = null;
     running = null;
     go.textContent = `Record ${step.secs} s`;
     live.textContent = "Failed: " + e.message;
