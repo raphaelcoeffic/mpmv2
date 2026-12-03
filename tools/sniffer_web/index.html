@@ -42,7 +42,10 @@
   in the sweep, ch=0-82), "@mark <ms since the start> <prompt>" lines.
   "@restart reset=<reason>": the stick restarted (its watchdog), the next
   phase sets it up again. "@serial <error>": a serial read error (buffer
-  overrun, framing...) the page got over, a line lost.
+  overrun, framing...) the page got over, a line lost. Sanwa follow step
+  (FHSS-1, sniffer 10): "@map <json>" (the hop map loaded), the "@ok" answers
+  to fhtab / fhhop / fhcand, then fhrx's lines: "@fh ...", "@fhlock ...",
+  "@fhlost ...", "@fhcode ..." and "@end fhrx ..." (src/core/bench_fhss.h).
 -->
 <style>
 :root {
@@ -205,7 +208,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "15";
+const PAGE_VERSION = "16";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -286,12 +289,48 @@ const SANWA_PROMPTS = [
   "Channel 8: switch or knob to its other end",
   "Channel 8: back. Done, all centred",
 ];
+// FHSS-1 follow step (sniffer 10: fhtab, fhhop, fhcand, fhrx, src/core/bench_fhss.h):
+// the transmitter's hop map (from a band sweep: doc/sanwa/maps, period_ns its
+// hop period, hops [ch, code as 8 bytes hex | null] in cycle order), loaded
+// into the stick, then fhrx hops with it: every frame as "@fh ...", the codes
+// it finds for the hops without one as "@fhcode ...". Maps of the transmitters
+// recorded so far, or one from a file (JSON, same fields)
+const SANWA_MAPS = [
+  { name: "RDS 8000 (recorded 2026-12-02)", period_ns: 23717555, hops: [[57,"c30e01160e3206ba"],[20,"83f7a82d7a4464d3"],[51,"f4da06dbbf4e6fb3"],[61,null],[23,null],[26,null],[60,null],[59,"bf5498b9b7305a88"],[46,"0c3cfaf9f0f210c9"],[48,null],[31,null],[36,null],[22,null],[24,"9e08d1ae595ee8f0"],[39,"7d2d4954d08040c1"],[42,null],[17,"7d2d4954d08040c1"],[62,"e08301faab3e8fac"],[21,"0c5d24309fca6dbd"],[64,null],[47,null],[18,"d0d28ebc822fe3b4"],[25,"3f2c4eaa71487ac9"],[52,"dc68089997aeaf8c"],[19,null],[38,null],[29,"c0908fbb7c8e2b8e"],[40,"bc5d9a5bee7f42eb"],[55,"1e6af037527b11d4"],[58,null],[33,null],[28,"03bc6e8aefbdfef8"],[27,"42ae9c1cda6705f6"],[14,null],[37,"bf5498b9b7305a88"],[16,null],[63,null],[34,null],[41,null],[35,"8817133b2dbf06d6"],[54,"9b75f7e0148db580"],[45,null],[56,null],[49,"42ae9c1cda6705f6"],[44,"b6f2e61b805a36b4"],[43,"0c5d24309fca6dbd"],[30,"17ff9e213690c782"],[53,null],[32,"9b75f7e0148db580"],[15,"c30e01160e3206ba"],[50,"3d707c94dc84ad95"]] },
+  { name: "Aero Sport 5 #1 (recorded 2026-12-02)", period_ns: 23601500, hops: [[47,"42ae9c1cda6705f6"],[44,"0c3cfaf9f0f210c9"],[24,null],[22,"9e08d1ae595ee8f0"],[39,null],[53,"1e6af037527b11d4"],[34,null],[48,"3d707c94dc84ad95"],[57,"bf5498b9b7305a88"],[52,"9b75f7e0148db580"],[32,null],[28,"17ff9e213690c782"],[52,"9b75f7e0148db580"],[52,"9b75f7e0148db580"],[58,null],[49,"f4da06dbbf4e6fb3"],[23,"3f2c4eaa71487ac9"],[52,"9b75f7e0148db580"],[45,null],[18,"83f7a82d7a4464d3"],[51,null],[32,null],[41,"0c5d24309fca6dbd"],[30,"9b75f7e0148db580"],[15,"7d2d4954d08040c1"],[37,"7d2d4954d08040c1"],[42,"b6f2e61b805a36b4"],[44,"0c3cfaf9f0f210c9"],[56,null],[33,"8817133b2dbf06d6"],[54,null],[37,"7d2d4954d08040c1"],[29,null],[35,"bf5498b9b7305a88"],[16,"d0d28ebc822fe3b4"],[25,"42ae9c1cda6705f6"],[14,null],[63,"405632d90fd95d97"],[60,"e08301faab3e8fac"],[21,"5f303b569645f4a1"],[26,"03bc6e8aefbdfef8"],[27,"c0908fbb7c8e2b8e"],[40,null],[17,null],[38,"bc5d9a5bee7f42eb"],[55,"c30e01160e3206ba"],[20,null],[52,"9b75f7e0148db580"],[19,"0c5d24309fca6dbd"],[64,"9e08d1ae595ee8f0"],[62,null]] },
+  { name: "Aero Sport 5 #2 (recorded 2026-12-02)", period_ns: 23645085, hops: [[60,null],[59,"bf5498b9b7305a88"],[46,"0c3cfaf9f0f210c9"],[48,null],[31,null],[36,null],[22,null],[24,"9e08d1ae595ee8f0"],[39,"7d2d4954d08040c1"],[42,null],[17,"7d2d4954d08040c1"],[62,"e08301faab3e8fac"],[21,"0c5d24309fca6dbd"],[64,null],[47,null],[18,"d0d28ebc822fe3b4"],[25,"3f2c4eaa71487ac9"],[52,"dc68089997aeaf8c"],[19,null],[38,null],[29,"c0908fbb7c8e2b8e"],[40,"bc5d9a5bee7f42eb"],[55,"1e6af037527b11d4"],[58,null],[33,null],[28,"03bc6e8aefbdfef8"],[27,"42ae9c1cda6705f6"],[14,null],[37,"bf5498b9b7305a88"],[16,null],[63,null],[34,null],[41,null],[35,"8817133b2dbf06d6"],[54,"9b75f7e0148db580"],[45,null],[56,null],[49,"42ae9c1cda6705f6"],[44,"b6f2e61b805a36b4"],[43,"0c5d24309fca6dbd"],[30,"17ff9e213690c782"],[53,null],[32,"9b75f7e0148db580"],[15,"c30e01160e3206ba"],[50,"3d707c94dc84ad95"],[57,"c30e01160e3206ba"],[20,"83f7a82d7a4464d3"],[51,"f4da06dbbf4e6fb3"],[61,null],[23,null],[26,null]] },
+];
+const SANWA_CANDS = ["83f7a82d7a4464d3", "3f2c4eaa71487ac9", "17ff9e213690c782", "bc5d9a5bee7f42eb", "24f5ddf87a7774e7", "3d707c94dc84ad95", "1e6af037527b11d4", "62f52baafc33bfaf", "405632d90fd95d97", "8e4ad0a9a7ff20ca", "4c979dbfb83db5be", "0c5d24309fca6dbd", "501433def17895ad", "0c3cfaf9f0f210c9", "f4da06dbbf4e6fb3", "9e08d1ae595ee8f0", "c0908fbb7c8e2b8e", "8069268008f849e7", "7d2d4954d08040c1", "b6f2e61b805a36b4", "42ae9c1cda6705f6", "9b75f7e0148db580", "bf5498b9b7305a88", "35d1fc9723d4c988", "e1d631265fbd4093", "dc68089997aeaf8c", "c30e01160e3206ba", "e08301faab3e8fac", "5cd59cb8469c7d84", "f1c6fe5c9da54fb7", "58b5b3dd0e28f1b0", "5f303b569645f4a1", "03bc6e8aefbdfef8", "8817133b2dbf06d6", "f1943021a11c88a9", "d0d28ebc822fe3b4", "8cfa479b83a566d0", "07bd9f26c8310fb8", "ef039589b471619d", "40ba97d5864fccd1", "d7a154b15e89ae86"];
+const SANWA_FOLLOW_S = 7;
+const SANWA_FOLLOW_PROMPTS = [
+  [15, "Sticks centred, hands off: the stick is finding the transmitter"],
+  [10, "Aileron: move the stick SLOWLY all the way right, then all the way left, then back to centre"],
+  [10, "Elevator: SLOWLY all the way forward, then all the way back, then centre"],
+  [10, "Throttle: SLOWLY all the way up, then all the way down, then to the middle"],
+  [10, "Rudder: SLOWLY all the way right, then all the way left, then centre"],
+  [SANWA_FOLLOW_S, "Channel 5: switch through its positions, 2 seconds each (knob: turn it slowly end to end)"],
+  [SANWA_FOLLOW_S, "Channel 6: the same"],
+  [SANWA_FOLLOW_S, "Channel 7: the same"],
+  [SANWA_FOLLOW_S, "Channel 8: the same"],
+  [10, "Trims: aileron trim a few clicks right, then back to where it was"],
+  [6, "Done: all back to centre, hands off"],
+];
+const sanwaFollow = (step) => {
+  const m = step.map, hops = m.hops;
+  const start = Math.max(0, hops.findIndex((h) => h && h[1]));
+  const cmds = [`fhtab ${hops.length}`];
+  hops.forEach((h, i) => { if (h && h[0] != null) cmds.push(`fhhop ${i} ${h[0]}${h[1] ? " " + h[1] : ""}`); });
+  if (hops.some((h) => h && h[0] != null && !h[1])) SANWA_CANDS.forEach((c, i) => cmds.push(`fhcand ${i} ${c}`));
+  cmds.push(`fhrx ${step.secs} ${m.period_ns} 162 ${start}`);
+  return [{ cmds, until: "@end fhrx", secs: step.secs + 10, blocking: true, setup: [] }];
+};
 // Raw captures with the sync pairs in turn for secs, after the given commands.
 // setup: the commands that set the stick up for a phase again after a restart
 const sanwaRaw = (first, secs, setup) => Array.from({ length: Math.max(1, Math.round(secs / SANWA_HOP_S)) },
   (_, k) => ({ cmds: [...(k ? ["stop"] : first), `sync ${SANWA_SYNCS[k % SANWA_SYNCS.length]}`, SANWA_RAW],
                secs: SANWA_HOP_S, setup }));
 const SANWA_PHASES = (step) => {
+  if (step.map) return sanwaFollow(step);
   if (step.sweep) {
     // each channel: its hop time (rssitrace), then raw captures, one hop cycle each
     return SANWA_SWEEP.flatMap((ch, i) => {
@@ -455,6 +494,9 @@ const SYSTEMS = {
         what: "About 4 minutes. Transmitter on, sticks centred, 1 to 2 m from the stick (not closer: the channels next to the one it uses then hear it almost as loud). Don't touch it and don't switch it off: the stick listens to every channel in turn, to learn the order the transmitter hops in." },
       { title: "Link (bind) a receiver (optional)", secs: 40, ch: () => sanwaCh(0),
         what: "Only if you have a receiver: link (bind) it as its manual says, close to the transmitter. Skip this step if you have none." },
+      { title: "Follow the transmitter, sticks slowly (FHSS-1)", packet: "@fh ", mapSel: true,
+        secs: 10 + SANWA_FOLLOW_PROMPTS.reduce((t, p) => t + p[0], 0), prompts: SANWA_FOLLOW_PROMPTS,
+        what: "Choose this transmitter's hop map below (a file if you were sent one). Transmitter on, 1 to 2 m from the stick, then follow the instructions that appear here: the stick hops along with the transmitter and catches every frame, so move each stick slowly." },
     ],
   },
 };
@@ -867,8 +909,9 @@ async function afterConnect() {
 // air for T-FHSS Air, 4: tfhssrx follows a Surface bind over the list, 5:
 // and hears the receiver's reply on the next list channel, 6: rssiscan, 7:
 // rxraw carrier sense, sync alt word, rssitrace, 8: rxraw 1400, rssitrace t0=,
-// 9: watchdog, "# mpm-v2 bench ready reset=" after a restart)
-const SNIFFER_VERSION = 9;
+// 9: watchdog, "# mpm-v2 bench ready reset=" after a restart, 10: fhrx
+// follower with code search, Sanwa FHSS-1)
+const SNIFFER_VERSION = 10;
 async function sniffingWorks() {
   if (Number((bench.info.match(/sniffer=(\d+)/) || [])[1] || 0) < SNIFFER_VERSION) return false;
   try {
@@ -1034,6 +1077,17 @@ function stepUi(step, index) {
     <input class="note" placeholder="Note (optional): what you did, positions...">
     <div class="row"><button class="go">Record ${step.secs} s</button></div>
     <div class="live"></div>`;
+  if (step.mapSel) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `<select class="map"></select> <input class="mapfile" type="file" accept=".json,application/json">`;
+    const sel = row.querySelector(".map");
+    sel.appendChild(new Option("Choose the transmitter's hop map", ""));
+    SANWA_MAPS.forEach((m, i) => sel.appendChild(new Option(m.name, String(i))));
+    sel.appendChild(new Option("From a file (choose it on the right)", "file"));
+    row.querySelector(".mapfile").onchange = () => (sel.value = "file");
+    li.querySelector(".note").before(row);
+  }
   li.querySelector("h3").textContent = `${index + 1}. ${step.title}`;
   li.querySelector(".what").textContent = step.what;
   li.querySelector(".go").onclick = () => (running && running.li === li ? running.stop() : record(step, index, li));
@@ -1072,19 +1126,54 @@ $("b-extra").onclick = () => {
   stepUi({ title: "Free recording", secs: 30, ch: system().steps[0].ch, what: "Anything else: describe it in the note." }, n);
 };
 
+// The hop map chosen in a follow step: an embedded one or a file
+async function sanwaMapOf(li) {
+  const v = li.querySelector(".map").value;
+  if (v === "") throw new Error("Choose the transmitter's hop map first.");
+  if (v !== "file") return SANWA_MAPS[Number(v)];
+  const f = li.querySelector(".mapfile").files[0];
+  if (!f) throw new Error("Choose the map file first.");
+  let m;
+  try {
+    m = JSON.parse(await f.text());
+  } catch (e) {
+    throw new Error(`${f.name}: not a map (${e.message})`);
+  }
+  if (!Array.isArray(m.hops) || !m.hops.length || m.hops.length > 64 || !(m.period_ns > 0))
+    throw new Error(`${f.name}: not a map (period_ns, hops)`);
+  // Codes by DSM_pncodes name are not known here: as 16 hex digits
+  if (m.hops.some((h) => h && h[1] && !/^[0-9a-f]{16}$/i.test(h[1])))
+    throw new Error(`${f.name}: codes must be 16 hex digits`);
+  return { name: m.name || f.name, period_ns: m.period_ns, hops: m.hops };
+}
+
 async function record(step, index, li) {
   if (running) return;
   const go = li.querySelector(".go"), live = li.querySelector(".live");
   const sys = system(), oneCh = !sys.run;
   // Sanwa: the channel from the surveys recorded so far
   if (typeof step.ch === "function") step = { ...step, ch: step.ch() };
+  // Sanwa follow: the hop map chosen
+  if (step.mapSel) {
+    let map = null;
+    try {
+      map = await sanwaMapOf(li);
+    } catch (e) {
+      live.textContent = e.message;
+      live.className = "live status bad";
+      return;
+    }
+    step = { ...step, map };
+  }
   const pfx = step.packet || sys.packet;
   const rec = { step: index + 1, title: step.title,
                 system: sys.name + (step.survey ? ` survey=${step.survey}` : "") +
+                        (step.map ? ` map=${step.map.name.replace(/\s+/g, "_")}` : "") +
                         (step.ch ? ` ch=${step.ch}` : "") +
                         (sys.run && step.ch ? ` follow=${step.follow ? 1 : 0}` : ""),
                 note: li.querySelector(".note").value.trim(),
                 time: new Date().toISOString(), lines: [], packets: 0, good: 0 };
+  if (step.map) rec.lines.push("@map " + JSON.stringify(step.map));
   const syndromes = new Map();
   try {
     if (!(await openBench())) throw new Error("the sniffer doesn't answer: load it (step 2)");
