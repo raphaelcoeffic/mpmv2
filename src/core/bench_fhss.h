@@ -1,0 +1,72 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+// Frequency hopper with preamble-less 64-chip DSSS frames (Cypress
+// WirelessUSB LS SDR, 1 Mchip/s: Sanwa / Airtronics FHSS-1): one frame per
+// hop, the hops from a table, each a channel (2401 + ch MHz, the bench's
+// dsm channels) and a 64-chip code. Chips as the radio receives them, MSB
+// first: a bit is 1 when its 64 chips are the code (8 errors at most), 0
+// when they are the inverse (the convention of the sniffer page's raw
+// captures and doc/sanwa/tools).
+
+#define FHSS_HOPS 64
+#define FHSS_CH_NONE 0xFF  // hop not known: skipped
+#define FHSS_CANDS 48      // candidate codes for the hops whose code is not known
+
+typedef struct {
+  uint8_t ch;
+  uint64_t code;  // chip 0 (first on air) in bit 63; 0: not known (searched)
+} dsss_hop_t;
+
+extern dsss_hop_t dsss_hop_table[FHSS_HOPS];
+extern uint8_t dsss_hop_count;  // hops in a cycle
+// Codes tried on the hops whose code is not known (table order)
+extern uint64_t dsss_hop_cand[FHSS_CANDS];
+extern uint8_t dsss_hop_cand_count;
+
+// A code as the CYRF6936 takes it (MULTI's DSM_pncodes rows: 8 bytes, chips
+// LSB first) in the table's order
+uint64_t dsss_hop_code(const uint8_t* bytes);
+void dsss_hop_code_bytes(uint64_t code, uint8_t* bytes);  // and back
+
+typedef void (*dsss_hop_print_t)(const char* fmt, ...);
+
+// Follower. Waits on hop cfg->start's channel for its frame, then hops with
+// the transmitter: RX on each hop's channel FHSS_RX_LEAD_US (bench_fhss.c)
+// before its expected frame, sync on the second half of the hop's code
+// (either polarity), one capture, despread. Each frame printed as
+//   @fh <t_end> <hop> <ch> n=<bits> bad=<symbols> e=<chip errors> rssi=<dBm>
+//       [d=<us>] <hex>
+// t_end: micros() at the end of the burst (last good symbol); n bits from
+// the capture's first symbol (the synced one excluded) to that end, packed
+// MSB first in hex (bad symbols as 0); e: the worst symbol's chip errors;
+// d: t_end against the prediction (locked). Locked: phase and period follow
+// each frame's t_end; a whole cycle without a frame: waiting again.
+// Code search (locked): a hop with a channel but no code gets one candidate
+// per cycle (dsss_hop_cand), on its channel, then on the channels next to
+// it; a frame of 64 bits or more is a hit, checked over the next 4 cycles
+// with the same code 1 and 2 MHz either side (a strong frame is heard on
+// its image too); the loudest channel and the code are then the hop's:
+//   @fhcode <hop> <ch> cand=<i> tries=<n> rssi=<dBm> <code: 8 bytes as DSM_pncodes>
+// Only hops with a code are waited on.
+typedef struct {
+  uint32_t secs;        // 0: until stopped
+  uint32_t period_ns;   // hop period, first guess
+  uint16_t frame_bits;  // frame length: its start = t_end - frame_bits * 64 us
+  uint8_t start;        // hop to wait on
+  bool (*stop)();       // true: end the run now (the host asked), or NULL
+} dsss_hop_rx_cfg_t;
+void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print);
+
+// Transmitter emulator (rig tests of dsss_hop_rx_run()): one frame per hop over
+// the table, period_ns apart: bits 0001, the 32-bit header 0x0E57AB98, then
+// 8 words: frame counter, hop, 0x1111 x 2..7
+typedef struct {
+  uint32_t secs;
+  uint32_t period_ns;
+  uint16_t tx_power;
+  bool (*stop)();
+} dsss_hop_tx_cfg_t;
+void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print);

@@ -5,6 +5,7 @@
 
 #include "bench.h"
 #include "bench_fasst.h"
+#include "bench_fhss.h"
 #include "bench_jeti.h"
 #include "fasst_frame.h"
 #include "jeti_frame.h"
@@ -126,6 +127,16 @@
 //                                gap_us, default 30, merged; us from t0= in
 //                                the @ok, micros() as @rx / @raw), then @end
 //                                rssitrace
+//   fhtab <n>                    hop table of n hops (1..64), all unknown, no
+//                                candidate codes
+//   fhhop <i> <ch> [code hex]    hop i: bench dsm channel (2401 + ch MHz) and
+//                                its 64-chip code (8 bytes as DSM_pncodes),
+//                                none: searched by fhrx among the candidates
+//   fhcand <i> <code hex>        candidate code i (0..47) for that search
+//   fhrx [secs] [period_ns] [frame_bits] [start]  follower of a preamble-less
+//                                64-chip DSSS hopper (Sanwa FHSS-1) over the
+//                                table, blocking: @fh lines (bench_fhss.h)
+//   fhtx [secs] [period_ns]      its transmitter emulator (rig tests)
 //   rssiscan [first] [last] [ms] [dbm]  RSSI survey on the current PHY and channel
 //                                plan, channels first..last (default 0..83), ms
 //                                each (default 200): @rssi <ch> <MHz>
@@ -707,8 +718,9 @@ static void _print_chip()
 // hears its reply on the next list channel, 6 = rssiscan (Sanwa survey), 7 = rxraw
 // carrier sense level, rssitrace, sync alt word (preamble-less WirelessUSB LS/LR),
 // 8 = rxraw up to 1400 bytes (CC2652), rssitrace t0=, 9 = watchdog (CC26xx),
-// "# mpm-v2 bench ready reset=<reason>" after a reset
-#define BENCH_SNIFFER_VERSION 9
+// "# mpm-v2 bench ready reset=<reason>" after a reset, 10 = fhrx follower
+// with code search (fhtab, fhhop, fhcand: Sanwa FHSS-1)
+#define BENCH_SNIFFER_VERSION 10
 
 static void _cmd_info()
 {
@@ -2332,6 +2344,85 @@ static void _cmd_fasstrx(char* args)
   if (_phy_ok && !_apply_phy()) _report_radio_error("radio init");
 }
 
+// Hop table for fhrx / fhtx (bench_fhss.c)
+static void _cmd_fhtab(char* args)
+{
+  uint32_t n;
+  if (!_number(&args, &n) || n == 0 || n > FHSS_HOPS) {
+    _printf("@err usage: fhtab <hops 1..%d>\r\n", FHSS_HOPS);
+    return;
+  }
+  for (int i = 0; i < FHSS_HOPS; i++) dsss_hop_table[i] = (dsss_hop_t){.ch = FHSS_CH_NONE};
+  dsss_hop_count = n;
+  dsss_hop_cand_count = 0;
+  _printf("@ok fhtab hops=%u\r\n", dsss_hop_count);
+}
+
+static void _cmd_fhhop(char* args)
+{
+  uint32_t i, ch;
+  uint8_t code[8];
+  int n = 0;
+  if (!_number(&args, &i) || i >= dsss_hop_count || !_number(&args, &ch) || ch > 82 ||
+      ((n = _hex(args, code, sizeof(code))) != 0 && n != sizeof(code))) {
+    _print("@err usage: fhhop <i (below fhtab's n)> <ch 0..82> [code: 8 bytes hex]\r\n");
+    return;
+  }
+  dsss_hop_table[i] = (dsss_hop_t){.ch = ch, .code = n ? dsss_hop_code(code) : 0};
+  _printf("@ok fhhop %lu ch=%lu code=%08lx%08lx\r\n", i, ch, (uint32_t)(dsss_hop_table[i].code >> 32),
+          (uint32_t)dsss_hop_table[i].code);
+}
+
+static void _cmd_fhcand(char* args)
+{
+  uint32_t i;
+  uint8_t code[8];
+  if (!_number(&args, &i) || i >= FHSS_CANDS || i > dsss_hop_cand_count ||
+      _hex(args, code, sizeof(code)) != sizeof(code)) {
+    _printf("@err usage: fhcand <i 0..%d, in turn> <code: 8 bytes hex>\r\n", FHSS_CANDS - 1);
+    return;
+  }
+  dsss_hop_cand[i] = dsss_hop_code(code);
+  if (i == dsss_hop_cand_count) dsss_hop_cand_count++;
+  _printf("@ok fhcand %lu cands=%u\r\n", i, dsss_hop_cand_count);
+}
+
+// Preamble-less 64-chip DSSS follower (bench_fhss.c), blocking
+static void _cmd_fhrx(char* args)
+{
+  dsss_hop_rx_cfg_t cfg = {.stop = _host_stop};
+  cfg.secs = _number_or(&args, 10);
+  cfg.period_ns = _number_or(&args, 23717500);
+  cfg.frame_bits = _number_or(&args, 162);
+  cfg.start = _number_or(&args, 0);
+  if (_sx || cfg.period_ns < 2000000 || cfg.period_ns > 200000000 || cfg.frame_bits < 40 ||
+      cfg.frame_bits > 170 || cfg.start >= FHSS_HOPS) {
+    _print("@err usage: fhrx [secs] [period_ns] [frame_bits 40..170] [start hop] (CC26xx radio)\r\n");
+    return;
+  }
+  _job_stop();
+  _printf("@ok fhrx secs=%lu period_ns=%lu frame_bits=%u start=%u hops=%u\r\n", cfg.secs,
+          cfg.period_ns, cfg.frame_bits, cfg.start, dsss_hop_count);
+  dsss_hop_rx_run(&cfg, _printf);
+  if (_phy_ok && !_apply_phy()) _report_radio_error("radio init");
+}
+
+// Its transmitter emulator (bench_fhss.c), blocking
+static void _cmd_fhtx(char* args)
+{
+  dsss_hop_tx_cfg_t cfg = {.stop = _host_stop, .tx_power = _tx_power};
+  cfg.secs = _number_or(&args, 10);
+  cfg.period_ns = _number_or(&args, 23717500);
+  if (_sx || cfg.period_ns < 12000000 || cfg.period_ns > 200000000) {
+    _print("@err usage: fhtx [secs] [period_ns 12..200 ms] (CC26xx radio)\r\n");
+    return;
+  }
+  _job_stop();
+  _printf("@ok fhtx secs=%lu period_ns=%lu hops=%u\r\n", cfg.secs, cfg.period_ns, dsss_hop_count);
+  dsss_hop_tx_run(&cfg, _printf);
+  if (_phy_ok && !_apply_phy()) _report_radio_error("radio init");
+}
+
 // Jeti Duplex follower (bench_jeti.c), blocking
 static void _cmd_jetirx(char* args)
 {
@@ -2905,6 +2996,11 @@ static void _process_line(char* line)
   else if (!strcmp(cmd, "tfhssrx")) _cmd_tfhssrx(args);
   else if (!strcmp(cmd, "fasstrx")) _cmd_fasstrx(args);
   else if (!strcmp(cmd, "jetirx")) _cmd_jetirx(args);
+  else if (!strcmp(cmd, "fhtab")) _cmd_fhtab(args);
+  else if (!strcmp(cmd, "fhhop")) _cmd_fhhop(args);
+  else if (!strcmp(cmd, "fhcand")) _cmd_fhcand(args);
+  else if (!strcmp(cmd, "fhrx")) _cmd_fhrx(args);
+  else if (!strcmp(cmd, "fhtx")) _cmd_fhtx(args);
   else if (!strcmp(cmd, "edscan")) _cmd_edscan(args);
   else if (!strcmp(cmd, "rssiscan")) _cmd_rssiscan(args);
   else if (!strcmp(cmd, "rssitrace")) _cmd_rssitrace(args);
