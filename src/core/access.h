@@ -45,6 +45,11 @@ static inline bool access_is_setup(const uint8_t* f) { return f[0] == 0x03 && f[
 
 // The 47-entry hop table of a TX id (channels 0..236)
 void access_hop_table(uint16_t id, uint8_t table[ACCESS_HOPS]);
+// The same, or with the ACCST D16 LBT skips (lbt)
+void access_hop_table_ex(uint16_t id, bool lbt, uint8_t table[ACCESS_HOPS]);
+// ACCST D16 v2 control frame (after the length byte), FCC and LBT
+#define ACCESS_D16_LEN 29
+#define ACCESS_D16_PERIOD_US 9000
 
 // XOR keys: control frames, telemetry frames
 uint8_t access_key_tx(uint16_t id);

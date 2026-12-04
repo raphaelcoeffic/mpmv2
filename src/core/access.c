@@ -3,12 +3,26 @@
 
 void access_hop_table(uint16_t id, uint8_t table[ACCESS_HOPS])
 {
-  // ISRM 0x9310 / RX6R 0x99f0
+  access_hop_table_ex(id, false, table);
+}
+
+void access_hop_table_ex(uint16_t id, bool lbt, uint8_t table[ACCESS_HOPS])
+{
+  // ISRM 0x9310 / RX6R 0x99f0; ACCST D16 LBT: other skips (MULTI FrSkyX2_init_hop)
   uint8_t s = id % 46;
   if (s == 11 || s == 34) s++;
   uint8_t base = id % 5;
   for (uint8_t i = 0; i < ACCESS_HOPS; i++) {
     uint8_t ch = (uint8_t)(((s + 1) * i % 47) * 5 + base);
+    if (lbt) {
+      if (ch <= 1 || ch == 43 || ch == 44 || ch == 87 || ch == 88 || ch == 129 || ch == 130 ||
+          ch == 173 || ch == 174)
+        ch += 2;
+      else if (ch >= 216 && ch <= 218)
+        ch += 3;
+      table[i] = ch;
+      continue;
+    }
     switch (ch) {
       case 3: case 4: case 46: case 47: case 90: case 91:
       case 133: case 134: case 176: case 177: case 220: case 221:
