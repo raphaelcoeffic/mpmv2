@@ -132,6 +132,16 @@ void mpm_protocol_frame_data()
     for (uint8_t i = 1; i < 8; i++)
       if (d[i] != 0) sport_valid = true;  // not a payload full of 0
     if ((d[0] & 0x1F) > 0x1B) sport_valid = false;
+    // Room for the whole packet (7E, id, 7 bytes, stuffing), else dropped:
+    // written over the unsent bytes it would break the packets already queued
+    uint8_t len = 9;
+    for (uint8_t i = 1; i < 8; i++)
+      if (d[i] == BYTE_STUFF || d[i] == 0x7E) len++;
+    uint8_t used = (SportTail - SportHead) & (MAX_SPORT_BUFFER - 1);
+    if (sport_valid && used + len >= MAX_SPORT_BUFFER) {
+      debugln("SPort full, dropped");
+      sport_valid = false;
+    }
     if (sport_valid) {
       SportData[SportTail] = 0x7E;
       SportTail = (SportTail + 1) & (MAX_SPORT_BUFFER - 1);
@@ -146,17 +156,13 @@ void mpm_protocol_frame_data()
           SportData[SportTail] = d[i];
         SportTail = (SportTail + 1) & (MAX_SPORT_BUFFER - 1);
       }
-      uint8_t used = SportTail;
-      if (SportHead > SportTail)
-        used += MAX_SPORT_BUFFER - SportHead;
-      else
-        used -= SportHead;
-      if (used >= MAX_SPORT_BUFFER - (MAX_SPORT_BUFFER >> 2)) {
-        // The status at once: the radio holds its frames
-        DATA_BUFFER_LOW_on;
-        SEND_MULTI_STATUS_on;
-        debugln("Low buf=%d,h=%d,t=%d", used, SportHead, SportTail);
-      }
+      used += len;
+    }
+    if (used >= MAX_SPORT_BUFFER - (MAX_SPORT_BUFFER >> 2) && !IS_DATA_BUFFER_LOW_on) {
+      // The status at once: the radio holds its frames
+      DATA_BUFFER_LOW_on;
+      SEND_MULTI_STATUS_on;
+      debugln("Low buf=%d,h=%d,t=%d", used, SportHead, SportTail);
     }
   }
 #endif

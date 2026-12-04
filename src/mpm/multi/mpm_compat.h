@@ -113,6 +113,7 @@ extern bool lbt_power;
 // S.Port to the receiver: buffer filling up, in the status (protocol_flags3)
 #define DATA_BUFFER_LOW_on (mpm.data_buffer_low = true)
 #define DATA_BUFFER_LOW_off (mpm.data_buffer_low = false)
+#define IS_DATA_BUFFER_LOW_on (mpm.data_buffer_low)
 #define SEND_MULTI_STATUS_on mpm_send_status()
 
 #define GET_FLAG(ch, mask) (ch ? mask : 0)
