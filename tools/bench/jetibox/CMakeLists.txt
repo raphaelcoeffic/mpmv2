@@ -25,7 +25,7 @@ set(PULSE_PIN 3 CACHE STRING "servo pulse meter input")
 target_compile_definitions(jetibox PRIVATE JBOX_PIN=${JBOX_PIN} PULSE_PIN=${PULSE_PIN})
 
 target_compile_options(jetibox PRIVATE -Wall -Wextra)
-target_link_libraries(jetibox pico_stdlib pico_multicore pico_util hardware_pio hardware_clocks)
+target_link_libraries(jetibox pico_stdlib pico_multicore pico_util hardware_pio hardware_clocks hardware_pwm)
 
 pico_enable_stdio_usb(jetibox 1)
 pico_enable_stdio_uart(jetibox 0)

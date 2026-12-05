@@ -40,6 +40,38 @@
  *                        after the request; the pin is pulled up while
  *                        the sensor is on (the receiver releases the bus
  *                        after its request and has no pull-up of its own)
+ *   exbus master 125|250|off
+ *                        be the receiver instead (EX Bus master) at that
+ *                        speed: every 20 ms the next channel packet +
+ *                        request from exbus_replay.h (a REX10's, recorded),
+ *                        then listen for a slave's answer (3B ..). Our own
+ *                        bytes are dropped. The line is sampled before each
+ *                        cycle: low 3 times = the slave unpowered ("@m <t>
+ *                        off"), high again = powered ("@m <t> on"); the
+ *                        first good answer after that (or after this
+ *                        command) gives "@m <t> sync <ms> <cycles>"; each
+ *                        second "@m <t> <cycles> <answers> <bad> <ok>
+ *                        <bytes>" (ok: channel packets read, bytes: all
+ *                        read); "exbus master 125 echo": keep our own
+ *                        bytes (they come back as ok channel packets)
+ *   exbus shift <us>     the master's next cycles <us> later (phase tests)
+ *   exbus stat           "@ok exbus stat <sync ms|-1> <cycles> <ms since
+ *                        the mark>" (the mark: a kick, or leaving the
+ *                        bridge, which keeps the master running inside)
+ *   servo <us>|off       servo pulses (50 Hz) on JBOX_PIN instead of the
+ *                        JETIBOX line (an ESC's throttle input)
+ *   kick                 one servo pulse of 500 us (an ESCape32 ESC resets
+ *                        on an invalid pulse while stopped; more than one
+ *                        may reach its input detection after the reset); the exbus master's "sync" time counts from
+ *                        here ("@ok kick <t> phase <us>": where the bad
+ *                        pulse starts in the master's cycle), once the
+ *                        slave has gone quiet ("@m <t>
+ *                        reset <ms>": no answer for 2 cycles)
+ *   bridge               the USB serial <-> a half-duplex UART on JBOX_PIN
+ *                        (8N1, BRIDGE_BAUD, our own bytes dropped), raw,
+ *                        until the port is closed: an ESCape32 ESC's
+ *                        signal line (bootloader, CLI); the servo comes
+ *                        back afterwards if it was on
  *   sensor off|text|ex   be a sensor (the bus master) instead: every
  *                        SENSOR_GAP_US after its packet, a simple text
  *                        packet (text), preceded by an EX packet (ex: data,
@@ -56,12 +88,14 @@
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
 #include "hardware/pio.h"
+#include "hardware/pwm.h"
 #include "jbox_rx.pio.h"
 #include "jbox_tx.pio.h"
 #include "pulse.pio.h"
 #include "exbus_rx.pio.h"
 #include "exbus_tx.pio.h"
 #include "pico/multicore.h"
+#include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
 #include "pico/util/queue.h"
 
@@ -288,11 +322,12 @@ static void _core1(void)
 
 // Servo pulse meter on PULSE_PIN (pio1): 8 counts per us
 static PIO _ppio = pio1;
-static uint _sm_p;
+static uint _sm_p, _off_p;
+static pio_sm_config _cfg_p;
 
 static void _pulse_init(void)
 {
-  uint offset = pio_add_program(_ppio, &pulse_program);
+  uint offset = _off_p = pio_add_program(_ppio, &pulse_program);
   _sm_p = pio_claim_unused_sm(_ppio, true);
   pio_sm_config c = pulse_program_get_default_config(offset);
   sm_config_set_in_pins(&c, PULSE_PIN);
@@ -301,19 +336,20 @@ static void _pulse_init(void)
   pio_gpio_init(_ppio, PULSE_PIN);
   gpio_pull_down(PULSE_PIN);
   pio_sm_set_consecutive_pindirs(_ppio, _sm_p, PULSE_PIN, 1, false);
+  _cfg_p = c;
   pio_sm_init(_ppio, _sm_p, offset, &c);
   pio_sm_set_enabled(_ppio, _sm_p, true);
 }
 
 #define EXBUS_BAUD 125000
-static uint _sm_x, _sm_xt;
+static uint _sm_x, _sm_xt, _off_xr, _off_xt;
 static bool _exbus_all, _exbus_sensor;
 static uint32_t _exbus_delay = 500;  // us from the request's end to our answer
 static int _ex(uint8_t* p, uint32_t k, bool bus);
 
 static void _exbus_init(void)
 {
-  uint offset = pio_add_program(_ppio, &exbus_rx_program);
+  uint offset = _off_xr = pio_add_program(_ppio, &exbus_rx_program);
   _sm_x = pio_claim_unused_sm(_ppio, true);
   pio_sm_config c = exbus_rx_program_get_default_config(offset);
   sm_config_set_in_pins(&c, PULSE_PIN);
@@ -324,7 +360,7 @@ static void _exbus_init(void)
   pio_sm_init(_ppio, _sm_x, offset, &c);
   pio_sm_set_enabled(_ppio, _sm_x, true);
 
-  offset = pio_add_program(_ppio, &exbus_tx_program);
+  offset = _off_xt = pio_add_program(_ppio, &exbus_tx_program);
   _sm_xt = pio_claim_unused_sm(_ppio, true);
   c = exbus_tx_program_get_default_config(offset);
   sm_config_set_out_pins(&c, PULSE_PIN, 1);
@@ -350,6 +386,164 @@ static uint16_t _crc16(const uint8_t* d, int n)
 }
 
 static uint32_t _x_ex, _x_jb, _x_btn, _x_k;
+static uint8_t _xb[128];  // received bytes not parsed yet
+static int _xn;
+
+// exbus master
+#include "exbus_replay.h"
+static uint32_t _m_baud;  // 0: off
+static uint32_t _m_hold;  // delay the next cycle by this (us)
+static bool _quiet;       // no output (in the bridge: the USB carries its bytes)
+static int32_t _m_sync = -1;  // ms from the mark to the first answer (-1: none yet)
+static uint32_t _m_synccyc;
+#define QPRINTF(...) \
+  do { \
+    if (!_quiet) printf(__VA_ARGS__); \
+  } while (0)
+static uint32_t _m_t, _m_k, _m_low, _m_boot, _m_cyc, _m_ans;
+static uint32_t _m_last;  // the last answer
+static uint8_t _m_wait;   // 1: the next answer is the sync, 2: first the slave's silence (after a kick)
+static bool _m_off, _m_echo;  // _m_echo: keep our own bytes (a test of the receiver)
+static uint32_t _m_rx;                  // bytes received (not dropped)
+
+static void _exbus_baud(uint32_t baud)
+{
+  float div = (float)clock_get_hz(clk_sys) / (8.0f * baud);
+  pio_sm_set_clkdiv(_ppio, _sm_x, div);
+  pio_sm_set_clkdiv(_ppio, _sm_xt, div);
+}
+
+static const uint8_t* _m_p;  // the cycle going out
+static int _m_n;
+static uint32_t _m_skip, _m_tput;  // our bytes still to come back (dropped), time of the last one queued
+
+// The main loop calls this often: a cycle every 20 ms, queued without
+// blocking so that the reader keeps up (our own bytes are skipped there)
+static void _exbus_master_poll(void)
+{
+  if (!_m_baud) return;
+  uint32_t t = time_us_32();
+  while (_m_n && !pio_sm_is_tx_fifo_full(_ppio, _sm_xt)) {
+    pio_sm_put(_ppio, _sm_xt, *_m_p++);
+    _m_n--;
+    if (!_m_echo) _m_skip++;
+    _m_tput = t;
+  }
+  // An echo lost (bad stop bit): forget it once the line is quiet
+  if (_m_skip && !_m_n && pio_sm_is_tx_fifo_empty(_ppio, _sm_xt) && t - _m_tput > 120000000 / _m_baud)
+    _m_skip = 0;
+  if (_m_n || t - _m_t < 20000) return;
+  if (_m_hold) {  // this cycle _m_hold later: the phase moves
+    _m_t = t - 20000 + _m_hold;
+    _m_hold = 0;
+    return;
+  }
+  _m_t = t - _m_t < 40000 ? _m_t + 20000 : t;
+  // After a kick: no answer for 2 cycles = the slave has reset
+  if (_m_wait == 2 && t - _m_last > 45000) {
+    _m_wait = 1;
+    QPRINTF("@m %lu reset %lu\n", (unsigned long)t, (unsigned long)(t - _m_boot) / 1000);
+  }
+  // The line between cycles: an unpowered slave holds our pull-up low
+  if (!gpio_get(PULSE_PIN)) {
+    if (++_m_low >= 3 && !_m_off) {
+      _m_off = true;
+      _m_wait = 0;
+      QPRINTF("@m %lu off\n", (unsigned long)t);
+    }
+  } else {
+    _m_low = 0;
+    if (_m_off) {
+      _m_off = false;
+      _m_wait = 1;
+      _m_boot = t;
+      _m_cyc = 0;
+      QPRINTF("@m %lu on\n", (unsigned long)t);
+    }
+  }
+  _m_p = _exbus_replay[_m_k];
+  _m_n = _exbus_replay_len[_m_k];
+  if (++_m_k == EXBUS_REPLAY_N) _m_k = 0;
+  _m_cyc++;
+}
+
+static void _exbus_master_answer(void)
+{
+  _m_ans++;
+  uint32_t t = time_us_32();
+  _m_last = t;
+  if (_m_wait != 1) return;
+  _m_wait = 0;
+  _m_sync = (t - _m_boot) / 1000;
+  _m_synccyc = _m_cyc;
+  QPRINTF("@m %lu sync %lu %lu\n", (unsigned long)t, (unsigned long)(t - _m_boot) / 1000,
+          (unsigned long)_m_cyc);
+}
+
+static bool _servo_on;
+static int _servo_us;
+static uint32_t _kick_t, _kick_phase;
+
+// Non-blocking (the master must keep its timing): armed here, the bad pulse
+// set just after the next wrap by _kick_poll
+static uint8_t _kick_state;  // 1: wait for a wrap, 2: bad level set
+
+static void _kick(void)
+{
+  if (!_servo_on) return;
+  _kick_state = 1;
+  _kick_t = 0;
+}
+
+static void _kick_poll(void)
+{
+  if (!_kick_state) return;
+  uint slice = pwm_gpio_to_slice_num(JBOX_PIN);
+  uint32_t t = time_us_32();
+  if (_kick_state == 1) {
+    if (pwm_get_counter(slice) > 1000) return;
+    // Just after a wrap: the level takes effect at the next one (one bad pulse)
+    pwm_set_gpio_level(JBOX_PIN, 500);
+    _kick_t = t | 1;
+    uint32_t at = t + 20000 - pwm_get_counter(slice);
+    _kick_phase = _m_baud ? (at - _m_t) % 20000 : 0;
+    _m_boot = at;  // the sync time counts from the bad pulse
+    _m_cyc = 0;
+    _m_wait = 2;
+    _m_sync = -1;
+    _kick_state = 2;
+    QPRINTF("@ok kick %lu phase %lu live %d\n", (unsigned long)_kick_t, (unsigned long)_kick_phase,
+           _m_baud && _kick_t - _m_last < 45000);
+    return;
+  }
+  if (t - _kick_t < 25000) return;
+  _kick_state = 0;
+  if (_servo_on) pwm_set_gpio_level(JBOX_PIN, _servo_us);
+}
+
+static void _servo(int us)
+{
+  uint slice = pwm_gpio_to_slice_num(JBOX_PIN);
+  if (us <= 0) {
+    pwm_set_enabled(slice, false);
+    pio_gpio_init(_pio, JBOX_PIN);
+    _servo_on = false;
+    return;
+  }
+  if (!_servo_on) {
+    pwm_config c = pwm_get_default_config();
+    pwm_config_set_clkdiv(&c, clock_get_hz(clk_sys) / 1e6f);  // 1 us
+    pwm_config_set_wrap(&c, 19999);                             // 20 ms
+    pwm_init(slice, &c, false);
+  }
+  pwm_set_gpio_level(JBOX_PIN, us);
+  _servo_us = us;
+  if (!_servo_on) {
+    gpio_set_function(JBOX_PIN, GPIO_FUNC_PWM);
+    pwm_set_enabled(slice, true);
+    _servo_on = true;
+  }
+}
 
 // The answer to a request: 3B 01 len id <data id> <data len> data CRC16
 static void _exbus_answer(const uint8_t* req)
@@ -392,16 +586,97 @@ static void _exbus_answer(const uint8_t* req)
   }
 }
 
+#define BRIDGE_BAUD 38400
+
+static void _exbus_poll(void);
+
+// The pulse meter's state machine receives, the spare one sends (pio1 has
+// the EX Bus programs already)
+static void _bridge(void)
+{
+  int us = _servo_on ? _servo_us : 0;
+  _servo(0);
+  static int smt = -1;
+  if (smt < 0) smt = pio_claim_unused_sm(_ppio, true);
+  uint smr = _sm_p;
+  float div = (float)clock_get_hz(clk_sys) / (8.0f * BRIDGE_BAUD);
+  pio_sm_set_enabled(_ppio, smr, false);
+  pio_sm_config c = exbus_rx_program_get_default_config(_off_xr);
+  sm_config_set_in_pins(&c, JBOX_PIN);
+  sm_config_set_jmp_pin(&c, JBOX_PIN);
+  sm_config_set_in_shift(&c, true, false, 32);
+  sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
+  sm_config_set_clkdiv(&c, div);
+  pio_sm_init(_ppio, smr, _off_xr, &c);
+  c = exbus_tx_program_get_default_config(_off_xt);
+  sm_config_set_out_pins(&c, JBOX_PIN, 1);
+  sm_config_set_set_pins(&c, JBOX_PIN, 1);
+  sm_config_set_sideset_pins(&c, JBOX_PIN);
+  sm_config_set_out_shift(&c, true, false, 32);
+  sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
+  sm_config_set_clkdiv(&c, div);
+  pio_sm_set_pins_with_mask(_ppio, smt, 1u << JBOX_PIN, 1u << JBOX_PIN);
+  pio_sm_set_pindirs_with_mask(_ppio, smt, 0, 1u << JBOX_PIN);
+  pio_sm_init(_ppio, smt, _off_xt, &c);
+  pio_gpio_init(_ppio, JBOX_PIN);
+  gpio_pull_up(JBOX_PIN);
+  pio_sm_clear_fifos(_ppio, smr);
+  pio_sm_set_enabled(_ppio, smr, true);
+  pio_sm_set_enabled(_ppio, smt, true);
+  printf("@ok bridge GP%u %u\n", JBOX_PIN, BRIDGE_BAUD);
+  stdio_flush();
+  uint32_t echo = 0, t_put = 0;
+  _quiet = true;
+  while (stdio_usb_connected()) {
+    _exbus_master_poll();  // the master goes on (the slave reboots into it)
+    _exbus_poll();
+    if (!pio_sm_is_tx_fifo_full(_ppio, smt)) {
+      int ch = getchar_timeout_us(0);
+      if (ch >= 0) {
+        pio_sm_put(_ppio, smt, ch);
+        echo++;
+        t_put = time_us_32();
+      }
+    }
+    while (!pio_sm_is_rx_fifo_empty(_ppio, smr)) {
+      uint8_t b = pio_sm_get(_ppio, smr) >> 24;
+      if (echo) echo--;
+      else putchar_raw(b);
+    }
+    // An echo lost (bad stop bit): forget it once the line is quiet
+    if (echo && pio_sm_is_tx_fifo_empty(_ppio, smt) && time_us_32() - t_put > 100000000 / BRIDGE_BAUD)
+      echo = 0;
+  }
+  pio_sm_set_enabled(_ppio, smt, false);
+  pio_sm_set_enabled(_ppio, smr, false);
+  pio_sm_init(_ppio, _sm_p, _off_p, &_cfg_p);
+  pio_sm_set_enabled(_ppio, _sm_p, true);
+  pio_gpio_init(_pio, JBOX_PIN);
+  if (us) _servo(us);
+  _quiet = false;
+  // An ESCape32 bootloader left waiting starts the firmware on the servo's
+  // first pulse: the sync time counts from here
+  _m_boot = time_us_32();
+  _m_cyc = 0;
+  _m_wait = 1;
+  _m_sync = -1;
+}
+
 static void _exbus_poll(void)
 {
-  static uint8_t b[128];
-  static int n;
+  uint8_t* b = _xb;
+#define n _xn
   static uint32_t ok, bad, t0;
   static uint16_t ch[24];
   static int nch;
   while (!pio_sm_is_rx_fifo_empty(_ppio, _sm_x)) {
     uint8_t v = pio_sm_get(_ppio, _sm_x) >> 24;
-    if (n < (int)sizeof(b)) b[n++] = v;
+    if (_m_skip) {
+      _m_skip--;
+      continue;
+    }
+    _m_rx++;
+    if (n < (int)sizeof(_xb)) b[n++] = v;
     // Scan: a header with a whole packet, else drop a byte
     while (n >= 3) {
       int len = b[2];
@@ -413,6 +688,7 @@ static void _exbus_poll(void)
       if (n < len) break;
       if (_crc16(b, len - 2) == (b[len - 2] | b[len - 1] << 8)) {
         if (b[0] == 0x3D && b[1] == 0x01 && _exbus_sensor) _exbus_answer(b);
+        if (b[0] == 0x3B && _m_baud) _exbus_master_answer();
         if (b[0] == 0x3D && !_exbus_sensor) b[4] == 0x3A ? _x_ex++ : _x_jb++;
         if (b[0] != 0x3D && b[4] == 0x31) {
           ok++;
@@ -431,7 +707,7 @@ static void _exbus_poll(void)
       } else {
         bad++;
         static uint32_t t_dump;
-        if (b[0] == 0x3B && time_us_32() - t_dump > 1000000) {
+        if (b[0] == 0x3B && !_quiet && time_us_32() - t_dump > 1000000) {
           t_dump = time_us_32();
           char out[8 + 3 * 64], *q = out;
           q += sprintf(q, "@e");
@@ -449,6 +725,13 @@ static void _exbus_poll(void)
     printf("@r %lu %lu %lu %03lx\n", (unsigned long)t, (unsigned long)_x_ex, (unsigned long)_x_jb,
            (unsigned long)_x_btn);
   _x_ex = _x_jb = 0;
+#undef n
+  if (_m_baud) {
+    if (!_quiet) printf("@m %lu %lu %lu %lu %lu %lu\n", (unsigned long)t, (unsigned long)_m_cyc, (unsigned long)_m_ans,
+           (unsigned long)bad, (unsigned long)ok, (unsigned long)_m_rx);
+    _m_ans = ok = bad = _m_rx = 0;
+    return;
+  }
   if (!ok && !bad) return;
   if (_exbus_all) {
     if (bad) printf("@x %lu 0 %lu\n", (unsigned long)t, (unsigned long)bad);
@@ -525,11 +808,47 @@ static void _command(char* line)
       // pull-up of its own), else our start bit has no edge
       if (_exbus_sensor) gpio_pull_up(PULSE_PIN);
       else gpio_pull_down(PULSE_PIN);
+    } else if (v && !strcmp(v, "stat")) {
+      printf("@ok exbus stat %ld %lu %lu\n", (long)_m_sync, (unsigned long)_m_synccyc,
+             (unsigned long)(time_us_32() - _m_boot) / 1000);
+      return;
+    } else if (v && !strcmp(v, "shift")) {  // move the master's cycle later by <us>
+      char* w = strtok(NULL, " ");
+      _m_hold = w ? (uint32_t)atoi(w) % 20000 : 0;
+      printf("@ok exbus shift %s\n", w ? w : "0");
+      return;
+    } else if (v && !strcmp(v, "master")) {
+      char* w = strtok(NULL, " ");
+      _m_baud = !w || !strcmp(w, "off") ? 0 : atoi(w) == 250 ? 250000 : 125000;
+      char* x = strtok(NULL, " ");
+      _m_echo = x && !strcmp(x, "echo");
+      _exbus_baud(_m_baud ? _m_baud : EXBUS_BAUD);
+      if (_m_baud) {
+        _exbus_sensor = false;
+        gpio_pull_up(PULSE_PIN);
+        _m_t = _m_boot = time_us_32();
+        _m_k = _m_low = _m_cyc = _m_ans = _m_skip = _m_n = 0;
+        _m_off = false;
+        _m_wait = 1;
+      } else {
+        gpio_pull_down(PULSE_PIN);
+      }
+      printf("@ok exbus master %lu\n", (unsigned long)_m_baud);
+      return;
     } else if (v) {
       _exbus_all = !strcmp(v, "all");
     }
     printf("@ok exbus GP%u %u %s sensor %s delay %lu\n", PULSE_PIN, EXBUS_BAUD,
            _exbus_all ? "all" : "sec", _exbus_sensor ? "on" : "off", (unsigned long)_exbus_delay);
+  } else if (!strcmp(arg, "kick")) {
+    _kick();
+  } else if (!strcmp(arg, "bridge")) {
+    _bridge();
+  } else if (!strcmp(arg, "servo")) {
+    char* v = strtok(NULL, " ");
+    int us = v && strcmp(v, "off") ? atoi(v) : 0;
+    _servo(us);
+    printf("@ok servo GP%u %d\n", JBOX_PIN, us);
   } else if (!strcmp(arg, "pulse")) {
     printf("@ok pulse GP%u\n", PULSE_PIN);
   } else {
@@ -565,7 +884,7 @@ int main(void)
   unsigned since = 0;
   for (;;) {
     group_t g;
-    if (queue_try_remove(&_groups, &g)) {
+    if (queue_try_remove(&_groups, &g) && !_servo_on) {
       char out[24 + 3 * GROUP_MAX + 16], *p = out;
       p += sprintf(p, "@g %lu ", (unsigned long)g.t_us);
       for (int i = 0; i < g.n; i++) p += sprintf(p, "%03x", g.w[i]);
@@ -583,6 +902,8 @@ int main(void)
     }
     _pulse_poll();
     _exbus_poll();
+    _exbus_master_poll();
+    _kick_poll();
     int c = getchar_timeout_us(0);
     if (c == '\r' || c == '\n') {
       cmd[len] = 0;
