@@ -369,26 +369,57 @@ void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print)
   radio_off();
 }
 
-// Frame bits: 0001, header, 8 words
-static uint16_t _tx_bits(uint8_t* bits, uint16_t counter, uint8_t hop)
+// Word: value11 << 5 | CRC-5 (poly x^5+x^2+1, init 0, value MSB first)
+static uint16_t _word(uint16_t v)
+{
+  uint16_t r = (v & 0x7FF) << 5;
+  for (int i = 15; i >= 5; i--)
+    if (r >> i & 1) r ^= 0x25 << (i - 5);
+  return (v & 0x7FF) << 5 | r;
+}
+
+static void _put(uint8_t* bits, uint16_t* n, uint32_t v, uint8_t len, bool lsb_first)
+{
+  for (uint8_t i = 0; i < len; i++, (*n)++)
+    if (v >> (lsb_first ? i : len - 1 - i) & 1) bits[*n / 8] |= 0x80 >> (*n % 8);
+}
+
+// Frame bits after the header's first bit: its other 31, 8 words (bytes LSB first)
+static uint16_t _tx_bits(uint8_t* bits, uint32_t header, const uint16_t* values)
 {
   memset(bits, 0, (FHSS_TX_FRAME_BITS + 7) / 8);
   uint16_t n = 0;
-  uint32_t header = 0x0E57AB98;
-  uint16_t words[8] = {counter, hop, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777};
-  bits[0] = 0x10;  // 0001
-  n = 4;
-  for (int i = 31; i >= 0; i--, n++)
-    if (header >> i & 1) bits[n / 8] |= 0x80 >> (n % 8);
-  for (int w = 0; w < 8; w++)
-    for (int i = 15; i >= 0; i--, n++)
-      if (words[w] >> i & 1) bits[n / 8] |= 0x80 >> (n % 8);
+  _put(bits, &n, header, 31, false);
+  for (int w = 0; w < 8; w++) {
+    uint16_t x = _word(values[w]);
+    _put(bits, &n, x >> 8, 8, true);
+    _put(bits, &n, x & 0xFF, 8, true);
+  }
   return n;
+}
+
+// Sweep of one word at ms into FHSS_TX_SWEEP_MS: rest -> max -> min -> rest
+static uint16_t _swept(uint16_t rest, uint32_t ms)
+{
+  if (rest < FHSS_TX_MIN) rest = FHSS_TX_MIN;
+  if (rest > FHSS_TX_MAX) rest = FHSS_TX_MAX;
+  uint32_t span = FHSS_TX_MAX - FHSS_TX_MIN;
+  uint32_t s = 2 * span * ms / FHSS_TX_SWEEP_MS;
+  uint32_t up = FHSS_TX_MAX - rest;
+  if (s < up) return rest + s;
+  s -= up;
+  if (s < span) return FHSS_TX_MAX - s;
+  return FHSS_TX_MIN + (s - span);
+}
+
+static void _put_chips(uint8_t* p, uint64_t v, uint8_t bytes)
+{
+  for (int b = 0; b < bytes; b++) p[b] = v >> (8 * (bytes - 1 - b));
 }
 
 void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
 {
-  static uint8_t buf[8 * FHSS_TX_FRAME_BITS];
+  static uint8_t buf[4 + 8 * FHSS_TX_FRAME_BITS];
   uint8_t hops = dsss_hop_count;
   radio_phy_t phy = _phy(cfg->tx_power);
   if (!hops || radio_init(&phy) != RADIO_OK) {
@@ -397,13 +428,23 @@ void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
     return;
   }
   uint32_t frames = 0, late = 0, frac = 0;
-  uint32_t t_stop = micros() + cfg->secs * 1000000;
-  uint32_t at = micros() + 10000;
+  uint32_t t0 = micros(), t_stop = t0 + cfg->secs * 1000000;
+  uint32_t at = t0 + 10000;
   uint8_t bits[(FHSS_TX_FRAME_BITS + 7) / 8];
+  uint16_t values[8];
+  int swept = -1;
   for (uint8_t k = 0;; k = (k + 1) % hops, _advance(&at, &frac, cfg->period_ns)) {
     if ((cfg->secs && micros_after(t_stop)) || (cfg->stop && cfg->stop())) break;
     const dsss_hop_t* hop = &dsss_hop_table[k];
     if (hop->ch == FHSS_CH_NONE || !hop->code) continue;
+    memcpy(values, cfg->values, sizeof(values));
+    if (cfg->sweep) {
+      uint32_t ms = (at - t0) / 1000;
+      int w = ms / FHSS_TX_SWEEP_MS % 4;
+      values[w] = _swept(values[w], ms % FHSS_TX_SWEEP_MS);
+      if (w != swept) print("@fhsweep %d\r\n", swept = w);
+    }
+    uint16_t n = _tx_bits(bits, cfg->header, values);
     bool stop = false;
     while (micros_before(at - FHSS_TX_PREP_US))
       if (cfg->stop && cfg->stop()) {
@@ -414,14 +455,14 @@ void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
     radio_tx_wait();
     if (micros_after(at)) late++;
     radio_set_frequency(_khz(hop->ch));
-    uint16_t n = _tx_bits(bits, (uint16_t)frames, k);
-    for (uint16_t i = 0; i < n; i++) {
-      uint64_t v = bits[i / 8] & (0x80 >> (i % 8)) ? hop->code : ~hop->code;
-      for (int b = 0; b < 8; b++) buf[8 * i + b] = v >> (56 - 8 * b);
-    }
-    // Before the frame: preamble, then the second half of a 0 symbol
-    radio_set_sync_word(~(uint32_t)hop->code, 0);
-    radio_tx_start_at(buf, 8 * n, at);
+    // The header's first bit: its first 32 chips are the sync word, the
+    // second half the packet's first 4 bytes
+    uint64_t c0 = cfg->header >> 31 ? hop->code : ~hop->code;
+    _put_chips(buf, (uint32_t)c0, 4);
+    for (uint16_t i = 0; i < n; i++)
+      _put_chips(buf + 4 + 8 * i, bits[i / 8] & (0x80 >> (i % 8)) ? hop->code : ~hop->code, 8);
+    radio_set_sync_word((uint32_t)(c0 >> 32), 0);
+    radio_tx_start_at(buf, 4 + 8 * n, at);
     frames++;
   }
   radio_tx_wait();

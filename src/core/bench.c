@@ -137,7 +137,9 @@
 //   fhrx [secs] [period_ns] [frame_bits] [start]  follower of a preamble-less
 //                                64-chip DSSS hopper (Sanwa FHSS-1) over the
 //                                table, blocking: @fh lines (bench_fhss.h)
-//   fhtx [secs] [period_ns]      its transmitter emulator (rig tests)
+//   fhtx [secs] [period_ns] [header] [sweep] [E A T R 5 6 7 8]
+//                                FHSS-1 transmitter on that table (Sanwa
+//                                frames, bench_fhss.h), blocking
 //   rssiscan [first] [last] [ms] [dbm]  RSSI survey on the current PHY and channel
 //                                plan, channels first..last (default 0..83), ms
 //                                each (default 200): @rssi <ch> <MHz>
@@ -720,8 +722,9 @@ static void _print_chip()
 // carrier sense level, rssitrace, sync alt word (preamble-less WirelessUSB LS/LR),
 // 8 = rxraw up to 1400 bytes (CC2652), rssitrace t0=, 9 = watchdog (CC26xx),
 // "# mpm-v2 bench ready reset=<reason>" after a reset, 10 = fhrx follower
-// with code search (fhtab, fhhop, fhcand: Sanwa FHSS-1)
-#define BENCH_SNIFFER_VERSION 10
+// with code search (fhtab, fhhop, fhcand: Sanwa FHSS-1), 11 = fhtx sends
+// real FHSS-1 frames (32-bit header, values, sweep)
+#define BENCH_SNIFFER_VERSION 11
 
 static void _cmd_info()
 {
@@ -2645,18 +2648,30 @@ static void _cmd_fhrx(char* args)
   if (_phy_ok && !_apply_phy()) _report_radio_error("radio init");
 }
 
-// Its transmitter emulator (bench_fhss.c), blocking
+// FHSS-1 transmitter on the hop table (bench_fhss.c), blocking
 static void _cmd_fhtx(char* args)
 {
   dsss_hop_tx_cfg_t cfg = {.stop = _host_stop, .tx_power = _tx_power};
+  static const uint16_t rest[8] = {1215, 1215, 736, 1215, 1215, 1215, 1215, 1215};
   cfg.secs = _number_or(&args, 10);
   cfg.period_ns = _number_or(&args, 23717500);
-  if (_sx || cfg.period_ns < 12000000 || cfg.period_ns > 200000000) {
-    _print("@err usage: fhtx [secs] [period_ns 12..200 ms] (CC26xx radio)\r\n");
+  cfg.header = _number_or(&args, 0x8E57AB98);  // RDS 8000 (doc/sanwa)
+  cfg.sweep = _number_or(&args, 0);
+  bool ok = true;
+  for (int i = 0; i < 8; i++) {
+    cfg.values[i] = _number_or(&args, rest[i]);
+    ok = ok && cfg.values[i] < 2048;
+  }
+  if (_sx || !ok || cfg.period_ns < 12000000 || cfg.period_ns > 200000000) {
+    _print("@err usage: fhtx [secs] [period_ns 12..200 ms] [header 32 bits] [sweep 0|1]"
+           " [values E A T R 5 6 7 8, 0..2047] (CC26xx radio)\r\n");
     return;
   }
   _job_stop();
-  _printf("@ok fhtx secs=%lu period_ns=%lu hops=%u\r\n", cfg.secs, cfg.period_ns, dsss_hop_count);
+  _printf("@ok fhtx secs=%lu period_ns=%lu hops=%u header=%08lx sweep=%u values=%u %u %u %u %u %u %u %u\r\n",
+          cfg.secs, cfg.period_ns, dsss_hop_count, cfg.header, cfg.sweep, cfg.values[0],
+          cfg.values[1], cfg.values[2], cfg.values[3], cfg.values[4], cfg.values[5], cfg.values[6],
+          cfg.values[7]);
   dsss_hop_tx_run(&cfg, _printf);
   if (_phy_ok && !_apply_phy()) _report_radio_error("radio init");
 }

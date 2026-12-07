@@ -17,7 +17,9 @@ written to a copy of the map (--save, default MAPFILE with .found.json).
 
   dsss_hop.py [-p PORT] fake [--hops 51] [--seed 1] MAPFILE   write a made-up map
   dsss_hop.py [-p PORT] rx MAPFILE [SECS] [--start N] [--save F] follow: fhrx
-  dsss_hop.py [-p PORT] tx MAPFILE [SECS]                       emulate: fhtx
+  dsss_hop.py [-p PORT] tx MAPFILE [SECS] [--b0 0|1] [--sweep]  transmit: fhtx
+                                  (the map's "header": the 31 bits after the
+                                  first, 0/1 string; --b0 the first)
 
 The port opens with DTR and RTS low (ZBDongle-P: they drive BOOT and reset).
 """
@@ -185,7 +187,8 @@ def cmd_tx(a):
     m = json.loads(Path(a.map).read_text())
     link = Link(a.port or find_port())
     load(link, m)
-    run(link, f"fhtx {a.secs} {m['period_ns']}", "@end fhtx", a.secs, print)
+    hdr = f" {int(str(a.b0) + m['header'], 2):#x} {int(a.sweep)}" if m.get("header") else ""
+    run(link, f"fhtx {a.secs} {m['period_ns']}{hdr}", "@end fhtx", a.secs, print)
 
 
 def main():
@@ -208,6 +211,8 @@ def main():
     t = sub.add_parser("tx")
     t.add_argument("map")
     t.add_argument("secs", nargs="?", type=int, default=10)
+    t.add_argument("--b0", type=int, choices=(0, 1), default=1)
+    t.add_argument("--sweep", action="store_true")
     t.set_defaults(fn=cmd_tx)
     a = ap.parse_args()
     a.fn(a)

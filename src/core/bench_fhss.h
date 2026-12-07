@@ -60,13 +60,27 @@ typedef struct {
 } dsss_hop_rx_cfg_t;
 void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print);
 
-// Transmitter emulator (rig tests of dsss_hop_rx_run()): one frame per hop over
-// the table, period_ns apart: bits 0001, the 32-bit header 0x0E57AB98, then
-// 8 words: frame counter, hop, 0x1111 x 2..7
+// Transmitter (Sanwa / Airtronics FHSS-1 frames, doc/sanwa/README.md): one
+// frame per hop over the table, period_ns apart; hops without a code are
+// skipped. Frame, 160 bits: the 32-bit header (bit 31 first; per TX, it
+// sets the hop order), then 8 words, each value11 << 5 | CRC-5 (x^5+x^2+1,
+// init 0) big-endian, bytes LSB first; words E A T R 5 6 7 8 (values
+// ~735..1700, centre ~1215). On air: the radio's 8-chip preamble, then the
+// header's first bit's 64 chips (its first half as the sync word) and the
+// rest, no gap. sweep: words 0..3 in turn, each for FHSS_TX_SWEEP_MS, go
+// from their value to FHSS_TX_MAX, FHSS_TX_MIN and back at a constant speed
+// (others at their values), each start as
+//   @fhsweep <word>
 typedef struct {
   uint32_t secs;
   uint32_t period_ns;
   uint16_t tx_power;
+  uint32_t header;
+  bool sweep;
+  uint16_t values[8];
   bool (*stop)();
 } dsss_hop_tx_cfg_t;
+#define FHSS_TX_MIN 735
+#define FHSS_TX_MAX 1700
+#define FHSS_TX_SWEEP_MS 6000
 void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print);
