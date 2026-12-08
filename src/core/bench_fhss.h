@@ -51,11 +51,26 @@ typedef void (*dsss_hop_print_t)(const char* fmt, ...);
 // its image too); the loudest channel and the code are then the hop's:
 //   @fhcode <hop> <ch> cand=<i> tries=<n> rssi=<dBm> <code: 8 bytes as DSM_pncodes>
 // Only hops with a code are waited on.
+// Raw mode (raw, instead of the code search): a hop with a channel but no
+// code gets a raw capture each cycle once a full frame (150 bits or more)
+// came on a hop with a code (the reference): 8-bit sync (pairs in turn, as
+// the sniffer page's rxraw), carrier sense, RADIO_MAX_PKT_LEN bytes. The
+// code is then the chips' 64-chip period, placed by the reference frame's
+// bits (differential bits need no code: the header must match), each chip
+// a vote over the frame's symbols; taken when it despreads the capture
+// (64 bits or more). The first captures of each hop and the one that gave
+// a code are printed:
+//   @fhraw <hop> <ch> try=<n> rssi=<dBm> sync=<w>/<alt> ph=<chip phase>
+//          symbols=<n> at=<reference bit 0's symbol> agree=<n> dis=<n>
+//          init_us=<radio_init> ok|no <capture hex>
+// and a code as @fhcode with cand=-1. The table keeps the codes (fhtx after
+// fhrx sends on those hops too).
 typedef struct {
   uint32_t secs;        // 0: until stopped
   uint32_t period_ns;   // hop period, first guess
   uint16_t frame_bits;  // frame length: its start = t_end - frame_bits * 64 us
   uint8_t start;        // hop to wait on
+  bool raw;             // raw captures on the hops without a code (no search)
   bool (*stop)();       // true: end the run now (the host asked), or NULL
 } dsss_hop_rx_cfg_t;
 void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print);

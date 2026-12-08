@@ -134,9 +134,11 @@
 //                                its 64-chip code (8 bytes as DSM_pncodes),
 //                                none: searched by fhrx among the candidates
 //   fhcand <i> <code hex>        candidate code i (0..47) for that search
-//   fhrx [secs] [period_ns] [frame_bits] [start]  follower of a preamble-less
-//                                64-chip DSSS hopper (Sanwa FHSS-1) over the
-//                                table, blocking: @fh lines (bench_fhss.h)
+//   fhrx [secs] [period_ns] [frame_bits] [start] [raw]  follower of a
+//                                preamble-less 64-chip DSSS hopper (Sanwa
+//                                FHSS-1) over the table, blocking: @fh lines
+//                                (bench_fhss.h); raw 1: the hops without a
+//                                code from raw captures (@fhraw), no search
 //   fhtx [secs] [period_ns] [header] [sweep] [E A T R 5 6 7 8]
 //                                FHSS-1 transmitter on that table (Sanwa
 //                                frames, bench_fhss.h), blocking
@@ -723,8 +725,9 @@ static void _print_chip()
 // 8 = rxraw up to 1400 bytes (CC2652), rssitrace t0=, 9 = watchdog (CC26xx),
 // "# mpm-v2 bench ready reset=<reason>" after a reset, 10 = fhrx follower
 // with code search (fhtab, fhhop, fhcand: Sanwa FHSS-1), 11 = fhtx sends
-// real FHSS-1 frames (32-bit header, values, sweep)
-#define BENCH_SNIFFER_VERSION 11
+// real FHSS-1 frames (32-bit header, values, sweep), 12 = fhrx raw: codes
+// of the hops without one from raw captures (@fhraw)
+#define BENCH_SNIFFER_VERSION 12
 
 static void _cmd_info()
 {
@@ -2636,14 +2639,16 @@ static void _cmd_fhrx(char* args)
   cfg.period_ns = _number_or(&args, 23717500);
   cfg.frame_bits = _number_or(&args, 162);
   cfg.start = _number_or(&args, 0);
-  if (_sx || cfg.period_ns < 2000000 || cfg.period_ns > 200000000 || cfg.frame_bits < 40 ||
+  uint32_t raw = _number_or(&args, 0);
+  cfg.raw = raw == 1;
+  if (_sx || raw > 1 || cfg.period_ns < 2000000 || cfg.period_ns > 200000000 || cfg.frame_bits < 40 ||
       cfg.frame_bits > 170 || cfg.start >= FHSS_HOPS) {
-    _print("@err usage: fhrx [secs] [period_ns] [frame_bits 40..170] [start hop] (CC26xx radio)\r\n");
+    _print("@err usage: fhrx [secs] [period_ns] [frame_bits 40..170] [start hop] [raw 0|1] (CC26xx radio)\r\n");
     return;
   }
   _job_stop();
-  _printf("@ok fhrx secs=%lu period_ns=%lu frame_bits=%u start=%u hops=%u\r\n", cfg.secs,
-          cfg.period_ns, cfg.frame_bits, cfg.start, dsss_hop_count);
+  _printf("@ok fhrx secs=%lu period_ns=%lu frame_bits=%u start=%u hops=%u raw=%u\r\n", cfg.secs,
+          cfg.period_ns, cfg.frame_bits, cfg.start, dsss_hop_count, cfg.raw);
   dsss_hop_rx_run(&cfg, _printf);
   if (_phy_ok && !_apply_phy()) _report_radio_error("radio init");
 }

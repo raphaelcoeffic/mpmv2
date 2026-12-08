@@ -16,7 +16,8 @@ candidates, then the channels next to it): the codes found (@fhcode) are
 written to a copy of the map (--save, default MAPFILE with .found.json).
 
   dsss_hop.py [-p PORT] fake [--hops 51] [--seed 1] MAPFILE   write a made-up map
-  dsss_hop.py [-p PORT] rx MAPFILE [SECS] [--start N] [--save F] follow: fhrx
+  dsss_hop.py [-p PORT] rx MAPFILE [SECS] [--start N] [--save F] [--raw]  follow: fhrx
+                                  (--raw: codes from raw captures, no search)
   dsss_hop.py [-p PORT] tx MAPFILE [SECS] [--b0 0|1] [--sweep]  transmit: fhtx
                                   (the map's "header": the 31 bits after the
                                   first, 0/1 string; --b0 the first)
@@ -100,7 +101,7 @@ class Link:
         sys.exit(f"no answer to '{line}'")
 
 
-def load(link: Link, m: dict):
+def load(link: Link, m: dict, cands: bool = True):
     codes = dsm_codes()
     hops = m["hops"]
     link.cmd(f"fhtab {len(hops)}")
@@ -113,7 +114,7 @@ def load(link: Link, m: dict):
             search += 1
         else:
             link.cmd(f"fhhop {i} {h[0]} {code_bytes(h[1], codes).hex()}")
-    if search:
+    if search and cands:
         for i, c in enumerate(codes.values()):
             link.cmd(f"fhcand {i} {c.hex()}")
     known = sum(1 for h in hops if h and h[0] is not None and h[1])
@@ -153,12 +154,12 @@ def run(link: Link, start: str, end: str, secs: float, on_line):
 def cmd_rx(a):
     m = json.loads(Path(a.map).read_text())
     link = Link(a.port or find_port())
-    load(link, m)
+    load(link, m, not a.raw)
     st = {"frames": 0, "d": [], "n": {}, "words": [], "found": 0}
 
     def on(line):
         if a.verbose or not line.startswith("@fh "):
-            print(line)
+            print(line if a.verbose or not line.startswith("@fhraw ") else line[:160] + " ...")
         if line.startswith("@fhcode "):
             p = line.split()
             m["hops"][int(p[1])] = [int(p[2]), code_name(p[-1])]
@@ -171,7 +172,7 @@ def cmd_rx(a):
             n = int(f["n"])
             st["n"][n] = st["n"].get(n, 0) + 1
 
-    run(link, f"fhrx {a.secs} {m['period_ns']} {m.get('frame_bits', 162)} {a.start}", "@end fhrx",
+    run(link, f"fhrx {a.secs} {m['period_ns']} {m.get('frame_bits', 162)} {a.start} {int(a.raw)}", "@end fhrx",
         a.secs, on)
     if st["found"]:
         out = a.save or str(Path(a.map).with_suffix("")) + ".found.json"
@@ -207,6 +208,8 @@ def main():
     r.add_argument("--start", type=int, default=0)
     r.add_argument("-v", "--verbose", action="store_true", help="print every @fh line")
     r.add_argument("--save", help="map with the codes found (default MAPFILE.found.json)")
+    r.add_argument("--raw", action="store_true",
+                   help="codes of the hops without one from raw captures (sniffer 12), no search")
     r.set_defaults(fn=cmd_rx)
     t = sub.add_parser("tx")
     t.add_argument("map")

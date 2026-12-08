@@ -22,6 +22,15 @@
 #define FHSS_TX_PREP_US 1500
 // A searched code is taken on a frame of this many bits at least
 #define FHSS_SEARCH_BITS 64
+// Raw captures (cfg->raw) on the hops without a code: carrier sense level,
+// RX on this long before the frame, captures printed per hop at most
+#define FHSS_RAW_DBM -65
+#define FHSS_RAW_LEAD_US 500
+#define FHSS_RAW_PRINT 3
+// The code from a raw capture: symbols from its start for the chip phase,
+// differential bits that must agree with the reference frame's
+#define FHSS_RAW_PHASE_SYMBOLS 48
+#define FHSS_RAW_MIN_AGREE 40
 
 dsss_hop_t dsss_hop_table[FHSS_HOPS];
 uint8_t dsss_hop_count;
@@ -41,6 +50,15 @@ static const int8_t _check_off[] = {-2, -1, 1, 2};
 
 static radio_packet_t _pkt;
 
+// Raw captures: tries per hop, the reference frame (the last full one on a
+// hop with a code: header bits 1..31, then the words) and the 8-bit sync
+// pairs taken in turn (each must occur in the chips)
+static uint16_t _raw_tries[FHSS_HOPS];
+static uint8_t _ref[20];
+static uint16_t _ref_n;
+static const uint8_t _raw_syncs[][2] = {{0x84, 0xfd}, {0x83, 0xfa}, {0x56, 0xe8}, {0x7a, 0xd5}, {0xbd, 0xf8}};
+#define FHSS_RAW_SYNCS (sizeof(_raw_syncs) / sizeof(_raw_syncs[0]))
+
 uint64_t dsss_hop_code(const uint8_t* bytes)
 {
   uint64_t v = 0;
@@ -58,18 +76,20 @@ void dsss_hop_code_bytes(uint64_t code, uint8_t* bytes)
 
 static uint32_t _khz(uint8_t ch) { return FHSS_CH_BASE_KHZ + 1000u * ch; }
 
-static radio_phy_t _phy(uint16_t tx_power)
+static radio_phy_t _phy_sync(uint16_t tx_power, uint8_t sync_bits)
 {
   return (radio_phy_t){
       .symbol_rate = 1000000,
       .deviation = 250000,
       .rx_bw = 97,
       .preamble_bytes = 1,
-      .sync_bits = 32,
+      .sync_bits = sync_bits,
       .if_freq = (int16_t)0x8000,
       .tx_power = tx_power,
   };
 }
+
+static radio_phy_t _phy(uint16_t tx_power) { return _phy_sync(tx_power, 32); }
 
 // 64 chips from chip position pos (MSB of b[0] = 0); needs 9 bytes from pos / 8
 static uint64_t _get64(const uint8_t* b, uint32_t pos)
@@ -205,6 +225,197 @@ static uint64_t _search(uint8_t k, uint8_t* ch, int16_t* cand)
 // the demodulator's delay, the same for every frame)
 static uint32_t _t_end(const dsss_frame_t* f) { return _pkt.timestamp_us + f->ph + 64u * (f->last + 1); }
 
+static bool _bit(const uint8_t* b, uint16_t i) { return b[i / 8] >> (7 - i % 8) & 1; }
+
+// Differential symbol: 0 / 1 when two neighbour symbols are the same / the
+// inverse (8 chip errors at most), -1 when not clean
+static int8_t _dsym(uint64_t a, uint64_t b)
+{
+  uint8_t e = __builtin_popcountll(a ^ b);
+  return e <= 8 ? 0 : e >= 56 ? 1 : -1;
+}
+
+typedef struct {
+  uint8_t ph;          // chip phase of the symbols
+  uint16_t symbols;    // clean run from the capture's start
+  int16_t at;          // capture symbol of the reference's bit 0
+  uint16_t agree, dis; // differential bits against the reference
+  uint64_t code;
+} dsss_raw_t;
+
+// The code of a raw capture (a frame's chips from about its start, the
+// code not known): the chip phase where neighbour symbols are the same or
+// inverse, the symbols placed on the reference frame by their differential
+// bits (bit i ^ bit i+1: no code needed), then each chip a vote over the
+// placed symbols (inverted where the reference's bit is 0). True if placed
+// without doubt and the code despreads the capture
+static bool _raw_code(const uint8_t* data, uint16_t len, dsss_raw_t* r)
+{
+  memset(r, 0, sizeof(*r));
+  if (len < 9 || _ref_n < 64) return false;
+  uint32_t chips = 8u * len - 8;
+  // Phases a few chips off still look clean: the fewest chip errors wins,
+  // a pair not clean (noise before the burst) the same cost for all
+  // Coarse over the first symbols, then within 3 chips over the capture
+  for (int pass = 0; pass < 2; pass++) {
+    uint32_t best = UINT32_MAX, symbols = pass ? chips / 64 : FHSS_RAW_PHASE_SYMBOLS;
+    int from = pass ? r->ph - 3 : 0, to = pass ? r->ph + 3 : 63;
+    for (int p = from; p <= to; p++) {
+      uint8_t ph = (p + 64) % 64;
+      uint32_t cost = 0;
+      for (uint32_t j = 0; j < symbols && ph + 64 * j + 128 <= chips; j++) {
+        uint8_t e = __builtin_popcountll(_get64(data, ph + 64 * j) ^ _get64(data, ph + 64 * j + 64));
+        e = e < 32 ? e : 64 - e;
+        cost += e <= 8 ? e : 16;
+      }
+      if (cost < best) {
+        best = cost;
+        r->ph = ph;
+      }
+    }
+  }
+  // Differential bits of the burst (noise before it: not clean), up to the
+  // first FHSS_END_GAP not clean after it
+  static int8_t d[RADIO_MAX_PKT_LEN / 8];
+  uint16_t n = 0, gap = 0, last = 0, run = 0;
+  bool burst = false;
+  for (uint32_t j = 0; r->ph + 64 * j + 128 <= chips && n < sizeof(d); j++) {
+    d[n] = _dsym(_get64(data, r->ph + 64 * j), _get64(data, r->ph + 64 * j + 64));
+    if (d[n] < 0) {
+      run = 0;
+      if (burst && ++gap >= FHSS_END_GAP) break;
+    } else {
+      gap = 0;
+      last = n;
+      burst = burst || ++run >= 4;  // a noise symbol pair can look clean
+    }
+    n++;
+  }
+  n = last + 1;
+  r->symbols = n;
+  // Placement: capture symbol j = reference bit j - at; the header part of
+  // the reference (its first 30 differential bits) exact, the words (a value
+  // that moved changes its CRC too) 12 differences at most
+  int best_score = -1000, second = -1000;
+  for (int at = -(int)_ref_n + 2; at < (int)n - 2; at++) {
+    int agree = 0, dis = 0, hdis = 0;
+    for (int i = 0; i + 1 < _ref_n; i++) {
+      int j = at + i;
+      if (j < 0 || j >= n || d[j] < 0) continue;
+      if (d[j] == (_bit(_ref, i) ^ _bit(_ref, i + 1))) agree++;
+      else {
+        dis++;
+        if (i < 30) hdis++;
+      }
+    }
+    int score = hdis ? -1000 : agree - 8 * dis;
+    if (score > best_score) {
+      second = best_score;
+      best_score = score;
+      r->at = at;
+      r->agree = agree;
+      r->dis = dis;
+    } else if (score > second)
+      second = score;
+  }
+  if (r->agree < FHSS_RAW_MIN_AGREE || r->dis > 12 || best_score - second < 16) return false;
+  // Votes: symbol j holds reference bit j - at
+  uint8_t votes[64] = {0}, total = 0;
+  for (int j = 0; j < n && total < 255; j++) {
+    int i = j - r->at;
+    if (i < 0 || i >= _ref_n) continue;
+    uint64_t s = _get64(data, r->ph + 64 * j);
+    if (!_bit(_ref, i)) s = ~s;
+    for (int k = 0; k < 64; k++) votes[k] += s >> (63 - k) & 1;
+    total++;
+  }
+  for (int k = 0; k < 64; k++)
+    if (2 * votes[k] > total) r->code |= 1ULL << (63 - k);
+  // Check: the placed symbols are the code or its inverse as the reference's
+  // bits say (a value that moved: a few wrong, with its CRC)
+  uint16_t good = 0;
+  for (int j = 0; j < n; j++) {
+    int i = j - r->at;
+    if (i < 0 || i >= _ref_n) continue;
+    uint8_t e;
+    good += _symbol(_get64(data, r->ph + 64 * j), r->code, &e) == _bit(_ref, i);
+  }
+  return total >= FHSS_SEARCH_BITS && good + 12 >= total;
+}
+
+static void _print_raw(dsss_hop_print_t print, uint8_t hop, uint8_t ch, const uint8_t* sync,
+                       const dsss_raw_t* r, bool ok, uint32_t init_us)
+{
+  static const char digits[] = "0123456789abcdef";
+  print("@fhraw %u %u try=%u rssi=%d sync=%02x/%02x ph=%u symbols=%u at=%d agree=%u dis=%u init_us=%lu %s ",
+        hop, ch, _raw_tries[hop], _pkt.rssi, sync[0], sync[1], r->ph, r->symbols, r->at, r->agree,
+        r->dis, init_us, ok ? "ok" : "no");
+  char hex[2 * 96 + 1];
+  for (uint16_t i = 0; i < _pkt.len; i += 96) {
+    uint16_t m = _pkt.len - i < 96 ? _pkt.len - i : 96;
+    for (uint16_t k = 0; k < m; k++) {
+      hex[2 * k] = digits[_pkt.data[i + k] >> 4];
+      hex[2 * k + 1] = digits[_pkt.data[i + k] & 0xF];
+    }
+    hex[2 * m] = 0;
+    print("%s", hex);
+  }
+  print("\r\n");
+}
+
+// Raw capture of hop k (no code) at t_start: an 8-bit sync PHY, carrier
+// sense, one capture; the code from it into the table. False: stopped
+static bool _raw_hop(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print, uint8_t k,
+                     uint32_t t_start, uint32_t t_stop, uint32_t* found);
+
+static bool _raw_hop(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print, uint8_t k,
+                     uint32_t t_start, uint32_t t_stop, uint32_t* found)
+{
+  dsss_hop_t* hop = &dsss_hop_table[k];
+  const uint8_t* sync = _raw_syncs[_raw_tries[k] % FHSS_RAW_SYNCS];
+  _raw_tries[k]++;
+  uint32_t t0 = micros();
+  radio_phy_t phy = _phy_sync(0, 8);
+  bool ok = radio_init(&phy) == RADIO_OK && radio_set_frequency(_khz(hop->ch)) == RADIO_OK;
+  uint32_t init_us = micros() - t0;
+  radio_set_sync_word(0, sync[0]);
+  radio_set_rx_sync_alt(sync[1]);
+  bool run = true, got = false;
+  while (ok && micros_before(t_start - FHSS_RAW_LEAD_US)) {
+    if (_stopped(cfg) || (cfg->secs && micros_after(t_stop))) {
+      run = false;
+      break;
+    }
+  }
+  if (ok && run && radio_rx_start_cs(RADIO_MAX_PKT_LEN, FHSS_RAW_DBM) == RADIO_OK) {
+    uint32_t deadline = t_start + 8u * RADIO_MAX_PKT_LEN + FHSS_RX_LATE_US;
+    while (micros_before(deadline)) {
+      radio_poll();
+      if (radio_receive(&_pkt)) {
+        got = true;
+        break;
+      }
+    }
+  }
+  radio_rx_stop();
+  radio_set_rx_sync_alt(0);
+  phy = _phy(0);
+  radio_init(&phy);
+  if (!got) return run;
+  dsss_raw_t r;
+  bool coded = _raw_code(_pkt.data, _pkt.len, &r);
+  if (coded || _raw_tries[k] <= FHSS_RAW_PRINT) _print_raw(print, k, hop->ch, sync, &r, coded, init_us);
+  if (coded) {
+    uint8_t b[8];
+    hop->code = r.code;
+    (*found)++;
+    dsss_hop_code_bytes(hop->code, b);
+    print("@fhcode %u %u cand=-1 tries=%u rssi=%d %02x%02x%02x%02x%02x%02x%02x%02x\r\n", k, hop->ch,
+          _raw_tries[k], _pkt.rssi, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+  }
+  return run;
+}
+
 void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print)
 {
   uint8_t hops = dsss_hop_count;
@@ -219,6 +430,8 @@ void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print)
   uint32_t period_ns = cfg->period_ns;
   uint32_t frames = 0, misses = 0, locks = 0, off = 0, found = 0;
   memset(_tries, 0, sizeof(_tries));
+  memset(_raw_tries, 0, sizeof(_raw_tries));
+  _ref_n = 0;
   for (int i = 0; i < FHSS_HOPS; i++) _hit[i].cand = -1;
   uint32_t t_stop = micros() + cfg->secs * 1000000;
   uint8_t wait_hop = cfg->start;
@@ -280,6 +493,15 @@ void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print)
       uint64_t code = hop->code;
       int16_t cand = -1;
       dsss_hit_t* hit = &_hit[k];
+      if (!code && cfg->raw) {
+        // Raw capture once the reference frame is there
+        if (_ref_n < 64) continue;
+        if (!_raw_hop(cfg, print, k, t_pred - 64u * cfg->frame_bits, t_stop, &found)) {
+          run = false;
+          break;
+        }
+        continue;
+      }
       if (!code) {
         if (!dsss_hop_cand_count) continue;
         if (hit->cand < 0)
@@ -349,6 +571,10 @@ void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print)
       uint32_t t_end = _t_end(&f);
       int32_t d = (int32_t)(t_end - t_pred);
       _print_frame(print, t_end, k, ch, &f, true, d);
+      if (_frame_bits(&f) >= 150) {
+        memcpy(_ref, f.bits, sizeof(_ref));
+        _ref_n = _frame_bits(&f) < 8 * sizeof(_ref) ? _frame_bits(&f) : 8 * sizeof(_ref);
+      }
       if (d > FHSS_TRACK_US || d < -FHSS_TRACK_US) {
         off++;
         continue;
