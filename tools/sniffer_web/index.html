@@ -48,6 +48,9 @@
   "@fhlost ...", "@fhcode ..." and "@end fhrx ..." (src/core/bench_fhss.h).
   Sanwa clone step (sniffer 11): "@map <json>", fhtab / fhhop answers, then
   per part "@ok fhtx ... header=<32 bits hex>", "@fhsweep <word>" lines, "@end fhtx ...".
+  Sanwa find + clone step (sniffer 12): "@map <json>", fhtab / fhhop answers,
+  fhrx raw's lines (as the follow step's, plus "@fhraw ..." raw captures and
+  "@fhcode ... cand=-1"), then one fhtx part with the codes found.
 -->
 <style>
 :root {
@@ -210,7 +213,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "17";
+const PAGE_VERSION = "18";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -349,13 +352,35 @@ const sanwaClone = (step) => {
     until: "@end fhtx", secs: SANWA_CLONE_S + 5, blocking: true, setup: cmds,
   }));
 };
+// Find + clone (sniffer 12: fhrx raw, src/core/bench_fhss.h): the stick
+// follows the transmitter and takes the codes of the map's hops without one
+// from raw captures (the follow runs' 41 candidates don't have them), then,
+// transmitter off, sends as it with the table it now has (no hop skipped)
+const SANWA_FIND_S = 60, SANWA_FIND_OFF_S = 15, SANWA_FIND_TX_S = 60;
+const SANWA_FIND_PROMPTS = [
+  [SANWA_FIND_S + 2, "Transmitter ON, sticks centred, hands off, 1 to 2 m from the stick. The stick follows it and learns the hops it doesn't know yet (the receiver may stay on)"],
+  [SANWA_FIND_OFF_S, "Now switch the TRANSMITTER OFF. Leave the receiver on"],
+  [SANWA_FIND_TX_S, "The stick sends as the transmitter: servos move end to end one after the other. Watch the receiver's light: steady, or flickering as in step 7? Write it in the note"],
+];
+const sanwaFind = (step) => {
+  const m = step.map, hops = m.hops;
+  const start = Math.max(0, hops.findIndex((h) => h && h[1]));
+  const cmds = [`fhtab ${hops.length}`];
+  hops.forEach((h, i) => { if (h && h[0] != null) cmds.push(`fhhop ${i} ${h[0]}${h[1] ? " " + h[1] : ""}`); });
+  return [
+    { cmds: [...cmds, `fhrx ${SANWA_FIND_S} ${m.period_ns} 162 ${start} 1`], until: "@end fhrx",
+      secs: SANWA_FIND_S + 10, blocking: true, setup: [] },
+    { cmds: [`fhtx ${SANWA_FIND_OFF_S + SANWA_FIND_TX_S} ${m.period_ns} 0x${parseInt("1" + m.header, 2).toString(16)} 1`],
+      until: "@end fhtx", secs: SANWA_FIND_OFF_S + SANWA_FIND_TX_S + 5, blocking: true, setup: cmds },
+  ];
+};
 // Raw captures with the sync pairs in turn for secs, after the given commands.
 // setup: the commands that set the stick up for a phase again after a restart
 const sanwaRaw = (first, secs, setup) => Array.from({ length: Math.max(1, Math.round(secs / SANWA_HOP_S)) },
   (_, k) => ({ cmds: [...(k ? ["stop"] : first), `sync ${SANWA_SYNCS[k % SANWA_SYNCS.length]}`, SANWA_RAW],
                secs: SANWA_HOP_S, setup }));
 const SANWA_PHASES = (step) => {
-  if (step.map) return step.clone ? sanwaClone(step) : sanwaFollow(step);
+  if (step.map) return step.find ? sanwaFind(step) : step.clone ? sanwaClone(step) : sanwaFollow(step);
   if (step.sweep) {
     // each channel: its hop time (rssitrace), then raw captures, one hop cycle each
     return SANWA_SWEEP.flatMap((ch, i) => {
@@ -526,6 +551,10 @@ const SYSTEMS = {
         packetsWhat: "stick moves sent (the stick sends ~40 frames/s, one per hop)",
         secs: 5 + SANWA_CLONE_PROMPTS.reduce((t, p) => t + p[0], 0), prompts: SANWA_CLONE_PROMPTS,
         what: "Only with a receiver linked (bound) to this transmitter. Choose the transmitter's hop map below. Switch the TRANSMITTER OFF. Plug servos into the receiver, no motor or speed controller (the throttle channel moves too), switch the receiver on, about 1 m from the stick. The stick then sends as that transmitter, in two parts of 50 seconds: watch the servos (and the receiver's light, if it has one) and write in the note what happened in each part." },
+      { title: "Learn the missing hops, then pretend again (FHSS-1, receiver test)", packet: "@fhcode ", mapSel: true, find: true,
+        packetsWhat: "missing hops learnt",
+        secs: 5 + SANWA_FIND_PROMPTS.reduce((t, p) => t + p[0], 0), prompts: SANWA_FIND_PROMPTS,
+        what: "Only with a receiver linked (bound) to this transmitter. Choose the transmitter's hop map below. Servos in the receiver as in step 7 (no motor or speed controller), receiver about 1 m from the stick. Start with the TRANSMITTER ON: for one minute the stick follows it and learns the hops its map doesn't have yet. Then switch the transmitter off when asked (the receiver stays on): the stick sends as the transmitter for one minute, now on every hop. Watch the servos and the receiver's light and write in the note what you saw." },
     ],
   },
 };
@@ -940,8 +969,8 @@ async function afterConnect() {
 // rxraw carrier sense, sync alt word, rssitrace, 8: rxraw 1400, rssitrace t0=,
 // 9: watchdog, "# mpm-v2 bench ready reset=" after a restart, 10: fhrx
 // follower with code search, Sanwa FHSS-1), 11: fhtx sends real FHSS-1
-// frames (clone test)
-const SNIFFER_VERSION = 11;
+// frames (clone test), 12: fhrx raw (codes of the missing hops)
+const SNIFFER_VERSION = 12;
 async function sniffingWorks() {
   if (Number((bench.info.match(/sniffer=(\d+)/) || [])[1] || 0) < SNIFFER_VERSION) return false;
   try {
@@ -1189,7 +1218,7 @@ async function record(step, index, li) {
     let map = null;
     try {
       map = await sanwaMapOf(li);
-      if (step.clone && !map.header) throw new Error("This map has no header: the stick can't send as that transmitter.");
+      if ((step.clone || step.find) && !map.header) throw new Error("This map has no header: the stick can't send as that transmitter.");
     } catch (e) {
       live.textContent = e.message;
       live.className = "live status bad";
