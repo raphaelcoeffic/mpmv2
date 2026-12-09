@@ -50,7 +50,9 @@
   per part "@ok fhtx ... header=<32 bits hex>", "@fhsweep <word>" lines, "@end fhtx ...".
   Sanwa find + clone step (sniffer 12): "@map <json>", fhtab / fhhop answers,
   fhrx raw's lines (as the follow step's, plus "@fhraw ..." raw captures and
-  "@fhcode ... cand=-1"), then one fhtx part with the codes found.
+  "@fhcode ... cand=-1"; up to 120 s, ended once every missing code is
+  found), then one fhtx part with the codes found; a map without missing
+  codes: the fhtx part only. Maps: "b0" = the header's first bit (page 19).
 -->
 <style>
 :root {
@@ -213,7 +215,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "18";
+const PAGE_VERSION = "19";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -300,12 +302,15 @@ const SANWA_PROMPTS = [
 // into the stick, then fhrx hops with it: every frame as "@fh ...", the codes
 // it finds for the hops without one as "@fhcode ...". Maps of the transmitters
 // recorded so far (2026-12-07: hop order from the generator, x' = 13 x + c
-// mod 64, c from the header; codes the follow runs found; header: its 31
-// bits after the first one, never heard; step 7), or one from a file (JSON, same fields)
+// mod 64, c from the 32 header bits; codes: one per-channel table for all
+// three, Aero #1 moved 2 channels, complete since Dave's step 8 2026-12-09;
+// b0: the header's first bit, never heard, from the clone tests (RDS 1,
+// Aero #1 0; Aero #2 1 from its hop order); header: its other 31 bits), or
+// one from a file (JSON, same fields, b0 optional)
 const SANWA_MAPS = [
-  { name: "RDS 8000 (2026-12-07)", period_ns: 23717555, header: "0001110010101111010101110011000", hops: [[57,"c30e01160e3206ba"],[20,"83f7a82d7a4464d3"],[51,"f4da06dbbf4e6fb3"],[61,null],[23,"5f303b569645f4a1"],[26,"8817133b2dbf06d6"],[60,"62f52baafc33bfaf"],[59,"bf5498b9b7305a88"],[46,"0c3cfaf9f0f210c9"],[48,"8817133b2dbf06d6"],[31,"501433def17895ad"],[36,"f1943021a11c88a9"],[22,"b6f2e61b805a36b4"],[24,"9e08d1ae595ee8f0"],[39,"7d2d4954d08040c1"],[42,"35d1fc9723d4c988"],[17,"7d2d4954d08040c1"],[62,"e08301faab3e8fac"],[21,"0c5d24309fca6dbd"],[64,"35d1fc9723d4c988"],[47,"e1d631265fbd4093"],[18,"d0d28ebc822fe3b4"],[25,"3f2c4eaa71487ac9"],[52,"dc68089997aeaf8c"],[19,null],[38,"4c979dbfb83db5be"],[29,"c0908fbb7c8e2b8e"],[40,"bc5d9a5bee7f42eb"],[55,"1e6af037527b11d4"],[58,"f1943021a11c88a9"],[33,null],[28,"03bc6e8aefbdfef8"],[27,"42ae9c1cda6705f6"],[14,null],[37,"bf5498b9b7305a88"],[16,"4c979dbfb83db5be"],[63,null],[34,"8069268008f849e7"],[41,null],[35,"8817133b2dbf06d6"],[54,"9b75f7e0148db580"],[45,"24f5ddf87a7774e7"],[56,null],[49,"42ae9c1cda6705f6"],[44,"b6f2e61b805a36b4"],[43,"0c5d24309fca6dbd"],[30,"17ff9e213690c782"],[53,"501433def17895ad"],[32,"9b75f7e0148db580"],[15,"c30e01160e3206ba"],[50,"3d707c94dc84ad95"]] },
-  { name: "Aero Sport 5 #2 (2026-12-07)", period_ns: 23645085, header: "1110100110110010000101011001100", hops: [[60,"62f52baafc33bfaf"],[59,"bf5498b9b7305a88"],[46,"0c3cfaf9f0f210c9"],[48,"8817133b2dbf06d6"],[31,"501433def17895ad"],[36,"f1943021a11c88a9"],[22,"b6f2e61b805a36b4"],[24,"9e08d1ae595ee8f0"],[39,"7d2d4954d08040c1"],[42,"35d1fc9723d4c988"],[17,"7d2d4954d08040c1"],[62,"e08301faab3e8fac"],[21,"0c5d24309fca6dbd"],[64,"35d1fc9723d4c988"],[47,"e1d631265fbd4093"],[18,"d0d28ebc822fe3b4"],[25,"3f2c4eaa71487ac9"],[52,"dc68089997aeaf8c"],[19,null],[38,"4c979dbfb83db5be"],[29,"c0908fbb7c8e2b8e"],[40,"bc5d9a5bee7f42eb"],[55,"1e6af037527b11d4"],[58,"f1943021a11c88a9"],[33,null],[28,"03bc6e8aefbdfef8"],[27,"42ae9c1cda6705f6"],[14,null],[37,"bf5498b9b7305a88"],[16,"4c979dbfb83db5be"],[63,null],[34,"8069268008f849e7"],[41,null],[35,"8817133b2dbf06d6"],[54,"9b75f7e0148db580"],[45,"24f5ddf87a7774e7"],[56,null],[49,"42ae9c1cda6705f6"],[44,"b6f2e61b805a36b4"],[43,"0c5d24309fca6dbd"],[30,"17ff9e213690c782"],[53,"501433def17895ad"],[32,"9b75f7e0148db580"],[15,"c30e01160e3206ba"],[50,"3d707c94dc84ad95"],[57,"c30e01160e3206ba"],[20,"83f7a82d7a4464d3"],[51,"f4da06dbbf4e6fb3"],[61,null],[23,"5f303b569645f4a1"],[26,"8817133b2dbf06d6"]] },
-  { name: "Aero Sport 5 #1 (2026-12-07)", period_ns: 23601500, header: "1011011100100111000101011001100", hops: [[47,"42ae9c1cda6705f6"],[44,"0c3cfaf9f0f210c9"],[24,"8817133b2dbf06d6"],[22,"9e08d1ae595ee8f0"],[39,null],[61,null],[34,"f1943021a11c88a9"],[48,"3d707c94dc84ad95"],[57,"bf5498b9b7305a88"],[46,"8817133b2dbf06d6"],[31,null],[28,"17ff9e213690c782"],[53,"1e6af037527b11d4"],[58,"62f52baafc33bfaf"],[59,null],[49,"f4da06dbbf4e6fb3"],[23,"3f2c4eaa71487ac9"],[52,"9b75f7e0148db580"],[45,"e1d631265fbd4093"],[18,"83f7a82d7a4464d3"],[51,"501433def17895ad"],[32,"8069268008f849e7"],[41,"0c5d24309fca6dbd"],[30,"9b75f7e0148db580"],[15,"7d2d4954d08040c1"],[37,"7d2d4954d08040c1"],[42,"b6f2e61b805a36b4"],[43,"24f5ddf87a7774e7"],[56,"f1943021a11c88a9"],[33,"8817133b2dbf06d6"],[54,null],[36,"4c979dbfb83db5be"],[29,"501433def17895ad"],[35,"bf5498b9b7305a88"],[16,"d0d28ebc822fe3b4"],[25,"42ae9c1cda6705f6"],[14,"4c979dbfb83db5be"],[63,"405632d90fd95d97"],[60,"e08301faab3e8fac"],[21,"5f303b569645f4a1"],[26,"03bc6e8aefbdfef8"],[27,"c0908fbb7c8e2b8e"],[40,"35d1fc9723d4c988"],[17,null],[38,"bc5d9a5bee7f42eb"],[55,"c30e01160e3206ba"],[20,"b6f2e61b805a36b4"],[50,"dc68089997aeaf8c"],[19,"0c5d24309fca6dbd"],[64,"9e08d1ae595ee8f0"],[62,"35d1fc9723d4c988"]] },
+  { name: "RDS 8000 (2026-12-09)", period_ns: 23717555, b0: 1, header: "0001110010101111010101110011000", hops: [[57,"c30e01160e3206ba"],[20,"83f7a82d7a4464d3"],[51,"f4da06dbbf4e6fb3"],[61,"c92c069386b99ed7"],[23,"5f303b569645f4a1"],[26,"8817133b2dbf06d6"],[60,"62f52baafc33bfaf"],[59,"bf5498b9b7305a88"],[46,"0c3cfaf9f0f210c9"],[48,"8817133b2dbf06d6"],[31,"501433def17895ad"],[36,"f1943021a11c88a9"],[22,"b6f2e61b805a36b4"],[24,"9e08d1ae595ee8f0"],[39,"7d2d4954d08040c1"],[42,"35d1fc9723d4c988"],[17,"7d2d4954d08040c1"],[62,"e08301faab3e8fac"],[21,"0c5d24309fca6dbd"],[64,"35d1fc9723d4c988"],[47,"e1d631265fbd4093"],[18,"d0d28ebc822fe3b4"],[25,"3f2c4eaa71487ac9"],[52,"dc68089997aeaf8c"],[19,"c92c069386b99ed7"],[38,"4c979dbfb83db5be"],[29,"c0908fbb7c8e2b8e"],[40,"bc5d9a5bee7f42eb"],[55,"1e6af037527b11d4"],[58,"f1943021a11c88a9"],[33,"38b331ab2478a6bd"],[28,"03bc6e8aefbdfef8"],[27,"42ae9c1cda6705f6"],[14,"939c4e141a39cfe6"],[37,"bf5498b9b7305a88"],[16,"4c979dbfb83db5be"],[63,"f6ce0d12e366a694"],[34,"8069268008f849e7"],[41,"f6ce0d12e366a694"],[35,"8817133b2dbf06d6"],[54,"9b75f7e0148db580"],[45,"24f5ddf87a7774e7"],[56,"939c4e141a39cfe6"],[49,"42ae9c1cda6705f6"],[44,"b6f2e61b805a36b4"],[43,"0c5d24309fca6dbd"],[30,"17ff9e213690c782"],[53,"501433def17895ad"],[32,"9b75f7e0148db580"],[15,"c30e01160e3206ba"],[50,"3d707c94dc84ad95"]] },
+  { name: "Aero Sport 5 #2 (2026-12-09)", period_ns: 23645085, b0: 1, header: "1110100110110010000101011001100", hops: [[60,"62f52baafc33bfaf"],[59,"bf5498b9b7305a88"],[46,"0c3cfaf9f0f210c9"],[48,"8817133b2dbf06d6"],[31,"501433def17895ad"],[36,"f1943021a11c88a9"],[22,"b6f2e61b805a36b4"],[24,"9e08d1ae595ee8f0"],[39,"7d2d4954d08040c1"],[42,"35d1fc9723d4c988"],[17,"7d2d4954d08040c1"],[62,"e08301faab3e8fac"],[21,"0c5d24309fca6dbd"],[64,"35d1fc9723d4c988"],[47,"e1d631265fbd4093"],[18,"d0d28ebc822fe3b4"],[25,"3f2c4eaa71487ac9"],[52,"dc68089997aeaf8c"],[19,"c92c069386b99ed7"],[38,"4c979dbfb83db5be"],[29,"c0908fbb7c8e2b8e"],[40,"bc5d9a5bee7f42eb"],[55,"1e6af037527b11d4"],[58,"f1943021a11c88a9"],[33,"38b331ab2478a6bd"],[28,"03bc6e8aefbdfef8"],[27,"42ae9c1cda6705f6"],[14,"939c4e141a39cfe6"],[37,"bf5498b9b7305a88"],[16,"4c979dbfb83db5be"],[63,"f6ce0d12e366a694"],[34,"8069268008f849e7"],[41,"f6ce0d12e366a694"],[35,"8817133b2dbf06d6"],[54,"9b75f7e0148db580"],[45,"24f5ddf87a7774e7"],[56,"939c4e141a39cfe6"],[49,"42ae9c1cda6705f6"],[44,"b6f2e61b805a36b4"],[43,"0c5d24309fca6dbd"],[30,"17ff9e213690c782"],[53,"501433def17895ad"],[32,"9b75f7e0148db580"],[15,"c30e01160e3206ba"],[50,"3d707c94dc84ad95"],[57,"c30e01160e3206ba"],[20,"83f7a82d7a4464d3"],[51,"f4da06dbbf4e6fb3"],[61,"c92c069386b99ed7"],[23,"5f303b569645f4a1"],[26,"8817133b2dbf06d6"]] },
+  { name: "Aero Sport 5 #1 (2026-12-09)", period_ns: 23601500, b0: 0, header: "1011011100100111000101011001100", hops: [[47,"42ae9c1cda6705f6"],[44,"0c3cfaf9f0f210c9"],[24,"8817133b2dbf06d6"],[22,"9e08d1ae595ee8f0"],[39,"f6ce0d12e366a694"],[61,"f6ce0d12e366a694"],[34,"f1943021a11c88a9"],[48,"3d707c94dc84ad95"],[57,"bf5498b9b7305a88"],[46,"8817133b2dbf06d6"],[31,"38b331ab2478a6bd"],[28,"17ff9e213690c782"],[53,"1e6af037527b11d4"],[58,"62f52baafc33bfaf"],[59,"c92c069386b99ed7"],[49,"f4da06dbbf4e6fb3"],[23,"3f2c4eaa71487ac9"],[52,"9b75f7e0148db580"],[45,"e1d631265fbd4093"],[18,"83f7a82d7a4464d3"],[51,"501433def17895ad"],[32,"8069268008f849e7"],[41,"0c5d24309fca6dbd"],[30,"9b75f7e0148db580"],[15,"7d2d4954d08040c1"],[37,"7d2d4954d08040c1"],[42,"b6f2e61b805a36b4"],[43,"24f5ddf87a7774e7"],[56,"f1943021a11c88a9"],[33,"8817133b2dbf06d6"],[54,"939c4e141a39cfe6"],[36,"4c979dbfb83db5be"],[29,"501433def17895ad"],[35,"bf5498b9b7305a88"],[16,"d0d28ebc822fe3b4"],[25,"42ae9c1cda6705f6"],[14,"4c979dbfb83db5be"],[63,"405632d90fd95d97"],[60,"e08301faab3e8fac"],[21,"5f303b569645f4a1"],[26,"03bc6e8aefbdfef8"],[27,"c0908fbb7c8e2b8e"],[40,"35d1fc9723d4c988"],[17,"c92c069386b99ed7"],[38,"bc5d9a5bee7f42eb"],[55,"c30e01160e3206ba"],[20,"b6f2e61b805a36b4"],[50,"dc68089997aeaf8c"],[19,"0c5d24309fca6dbd"],[64,"9e08d1ae595ee8f0"],[62,"35d1fc9723d4c988"]] },
 ];
 const SANWA_CANDS = ["83f7a82d7a4464d3", "3f2c4eaa71487ac9", "17ff9e213690c782", "bc5d9a5bee7f42eb", "24f5ddf87a7774e7", "3d707c94dc84ad95", "1e6af037527b11d4", "62f52baafc33bfaf", "405632d90fd95d97", "8e4ad0a9a7ff20ca", "4c979dbfb83db5be", "0c5d24309fca6dbd", "501433def17895ad", "0c3cfaf9f0f210c9", "f4da06dbbf4e6fb3", "9e08d1ae595ee8f0", "c0908fbb7c8e2b8e", "8069268008f849e7", "7d2d4954d08040c1", "b6f2e61b805a36b4", "42ae9c1cda6705f6", "9b75f7e0148db580", "bf5498b9b7305a88", "35d1fc9723d4c988", "e1d631265fbd4093", "dc68089997aeaf8c", "c30e01160e3206ba", "e08301faab3e8fac", "5cd59cb8469c7d84", "f1c6fe5c9da54fb7", "58b5b3dd0e28f1b0", "5f303b569645f4a1", "03bc6e8aefbdfef8", "8817133b2dbf06d6", "f1943021a11c88a9", "d0d28ebc822fe3b4", "8cfa479b83a566d0", "07bd9f26c8310fb8", "ef039589b471619d", "40ba97d5864fccd1", "d7a154b15e89ae86"];
 const SANWA_FOLLOW_S = 7;
@@ -334,8 +339,9 @@ const sanwaFollow = (step) => {
 // Clone test (sniffer 11: fhtx, src/core/bench_fhss.h): the stick sends the
 // map's transmitter's frames (its header, its hops: those without a code
 // skipped), sticks swept one after the other (@fhsweep lines), in two parts:
-// the 32-bit header's first bit 1, then 0 (never seen: the follower syncs on
-// it; the maps hold the other 31). A receiver
+// the 32-bit header's first bit as the map has it (b0; 1 if it has none),
+// then the other one (never seen: the follower syncs on it; the maps hold
+// the other 31). A receiver
 // linked to that transmitter (switched off) should move its servos
 const SANWA_CLONE_S = 50;
 const SANWA_CLONE_PROMPTS = [
@@ -346,32 +352,43 @@ const sanwaClone = (step) => {
   const m = step.map, hops = m.hops;
   const cmds = [`fhtab ${hops.length}`];
   hops.forEach((h, i) => { if (h && h[0] != null && h[1]) cmds.push(`fhhop ${i} ${h[0]} ${h[1]}`); });
-  // The header's first bit is never heard (the follower syncs on it): 1, then 0
-  return [1, 0].map((b0, k) => ({
+  // The header's first bit is never heard (the follower syncs on it): the
+  // map's, then the other one
+  const b = m.b0 ?? 1;
+  return [b, 1 - b].map((b0, k) => ({
     cmds: [...(k ? [] : cmds), `fhtx ${SANWA_CLONE_S} ${m.period_ns} 0x${parseInt(b0 + m.header, 2).toString(16)} 1`],
     until: "@end fhtx", secs: SANWA_CLONE_S + 5, blocking: true, setup: cmds,
   }));
 };
 // Find + clone (sniffer 12: fhrx raw, src/core/bench_fhss.h): the stick
 // follows the transmitter and takes the codes of the map's hops without one
-// from raw captures (the follow runs' 41 candidates don't have them), then,
-// transmitter off, sends as it with the table it now has (no hop skipped)
-const SANWA_FIND_S = 60, SANWA_FIND_OFF_S = 15, SANWA_FIND_TX_S = 60;
-const SANWA_FIND_PROMPTS = [
-  [SANWA_FIND_S + 2, "Transmitter ON, sticks centred, hands off, 1 to 2 m from the stick. The stick follows it and learns the hops it doesn't know yet (the receiver may stay on)"],
+// from raw captures (the follow runs' 41 candidates don't have them), up to
+// SANWA_FIND_S, ended by the page once it has them all; then, transmitter
+// off, sends as it with the table it now has (no hop skipped, header first
+// bit b0 from the map, 1 if it has none). A map without missing codes: the
+// sending part only. Each phase shows its own prompts
+const SANWA_FIND_S = 120, SANWA_FIND_OFF_S = 15, SANWA_FIND_TX_S = 60;
+const SANWA_FIND_LEARN = "Transmitter ON, sticks centred, hands off, as close to the stick as you can (under 30 cm). The stick follows it and learns the hops it doesn't know yet, up to 2 minutes (the receiver may stay on)";
+const SANWA_FIND_SEND = [
   [SANWA_FIND_OFF_S, "Now switch the TRANSMITTER OFF. Leave the receiver on"],
-  [SANWA_FIND_TX_S, "The stick sends as the transmitter: servos move end to end one after the other. Watch the receiver's light: steady, or flickering as in step 7? Write it in the note"],
+  [SANWA_FIND_TX_S, "The stick sends as the transmitter: servos move end to end one after the other. Watch the receiver's light: steady, or does it blink? If it blinks: regularly (about once a second) or now and then? Write it in the note"],
 ];
 const sanwaFind = (step) => {
   const m = step.map, hops = m.hops;
   const start = Math.max(0, hops.findIndex((h) => h && h[1]));
+  const missing = hops.filter((h) => h && h[0] != null && !h[1]).length;
   const cmds = [`fhtab ${hops.length}`];
   hops.forEach((h, i) => { if (h && h[0] != null) cmds.push(`fhhop ${i} ${h[0]}${h[1] ? " " + h[1] : ""}`); });
+  const send = { cmds: [...(missing ? [] : cmds),
+                        `fhtx ${SANWA_FIND_OFF_S + SANWA_FIND_TX_S} ${m.period_ns} 0x${parseInt((m.b0 ?? 1) + m.header, 2).toString(16)} 1`],
+                 until: "@end fhtx", secs: SANWA_FIND_OFF_S + SANWA_FIND_TX_S + 5, blocking: true, setup: cmds,
+                 prompts: SANWA_FIND_SEND };
+  if (!missing) return [send];
   return [
     { cmds: [...cmds, `fhrx ${SANWA_FIND_S} ${m.period_ns} 162 ${start} 1`], until: "@end fhrx",
-      secs: SANWA_FIND_S + 10, blocking: true, setup: [] },
-    { cmds: [`fhtx ${SANWA_FIND_OFF_S + SANWA_FIND_TX_S} ${m.period_ns} 0x${parseInt("1" + m.header, 2).toString(16)} 1`],
-      until: "@end fhtx", secs: SANWA_FIND_OFF_S + SANWA_FIND_TX_S + 5, blocking: true, setup: cmds },
+      secs: SANWA_FIND_S + 10, blocking: true, setup: [],
+      prompts: [[SANWA_FIND_S + 2, SANWA_FIND_LEARN]], stopAfter: { prefix: "@fhcode ", count: missing } },
+    send,
   ];
 };
 // Raw captures with the sync pairs in turn for secs, after the given commands.
@@ -552,9 +569,9 @@ const SYSTEMS = {
         secs: 5 + SANWA_CLONE_PROMPTS.reduce((t, p) => t + p[0], 0), prompts: SANWA_CLONE_PROMPTS,
         what: "Only with a receiver linked (bound) to this transmitter. Choose the transmitter's hop map below. Switch the TRANSMITTER OFF. Plug servos into the receiver, no motor or speed controller (the throttle channel moves too), switch the receiver on, about 1 m from the stick. The stick then sends as that transmitter, in two parts of 50 seconds: watch the servos (and the receiver's light, if it has one) and write in the note what happened in each part." },
       { title: "Learn the missing hops, then pretend again (FHSS-1, receiver test)", packet: "@fhcode ", mapSel: true, find: true,
-        packetsWhat: "missing hops learnt",
-        secs: 5 + SANWA_FIND_PROMPTS.reduce((t, p) => t + p[0], 0), prompts: SANWA_FIND_PROMPTS,
-        what: "Only with a receiver linked (bound) to this transmitter. Choose the transmitter's hop map below. Servos in the receiver as in step 7 (no motor or speed controller), receiver about 1 m from the stick. Start with the TRANSMITTER ON: for one minute the stick follows it and learns the hops its map doesn't have yet. Then switch the transmitter off when asked (the receiver stays on): the stick sends as the transmitter for one minute, now on every hop. Watch the servos and the receiver's light and write in the note what you saw." },
+        packetsWhat: "missing hops learnt", phasePrompts: true, endWithPhases: true,
+        secs: 5 + SANWA_FIND_S + 12 + SANWA_FIND_OFF_S + SANWA_FIND_TX_S + 5,
+        what: "Only with a receiver linked (bound) to this transmitter. Choose the transmitter's hop map below. Servos in the receiver as in step 7 (no motor or speed controller), receiver about 1 m from the stick. If the map still misses hops, start with the TRANSMITTER ON, close to the stick: for up to two minutes the stick follows it and learns those hops, and moves on as soon as it has them all. Then switch the transmitter off when asked (the receiver stays on): the stick sends as the transmitter for one minute, on every hop. The maps on this page are complete now: with them the stick starts sending at once, so switch the transmitter off when asked. Watch the servos and the receiver's light and write in the note what you saw." },
     ],
   },
 };
@@ -1204,7 +1221,8 @@ async function sanwaMapOf(li) {
   if (m.hops.some((h) => h && h[1] && !/^[0-9a-f]{16}$/i.test(h[1])))
     throw new Error(`${f.name}: codes must be 16 hex digits`);
   if (m.header != null && !/^[01]{31}$/.test(m.header)) throw new Error(`${f.name}: header must be 31 bits (0 and 1)`);
-  return { name: m.name || f.name, period_ns: m.period_ns, header: m.header, hops: m.hops };
+  if (m.b0 != null && m.b0 !== 0 && m.b0 !== 1) throw new Error(`${f.name}: b0 must be 0 or 1`);
+  return { name: m.name || f.name, period_ns: m.period_ns, b0: m.b0, header: m.header, hops: m.hops };
 }
 
 async function record(step, index, li) {
@@ -1225,6 +1243,9 @@ async function record(step, index, li) {
       return;
     }
     step = { ...step, map };
+    // Learn step with a complete map: nothing to learn, count what is sent
+    if (step.find && !map.hops.some((h) => h && h[0] != null && !h[1]))
+      step = { ...step, packet: "@fhsweep ", packetsWhat: "stick moves sent (nothing to learn: the map is complete)" };
   }
   const pfx = step.packet || sys.packet;
   const rec = { step: index + 1, title: step.title,
@@ -1263,6 +1284,7 @@ async function record(step, index, li) {
     live.className = "live status" + (recent.length ? " ok" : "");
   };
   let phaseWait = null, tracing = false;  // Sanwa phases: the event a phase waits for
+  let curPhase = null, phaseHits = 0;  // the phase running, its stopAfter lines so far
   let restarted = false;  // the stick restarted: the next phase sets it up again
   let restarts = 0;
   bench.onRestart = (reason) => {
@@ -1283,6 +1305,10 @@ async function record(step, index, li) {
       phaseWait.resolve();
       phaseWait = null;
     }
+    // A phase that has all it needs (stopAfter): a newline ends its command
+    const sa = curPhase && curPhase.stopAfter;
+    if (sa && tracing && line.startsWith(sa.prefix) && ++phaseHits === sa.count)
+      link.writeText("\n").catch(() => {});
     if (line.startsWith(pfx)) {
       rec.packets++;
       const parts = line.split(" ");
@@ -1320,7 +1346,7 @@ async function record(step, index, li) {
       clearTimeout(timer);
       clearTimeout(promptTimer);
       if (dropped) rec.lines.push(`@dropped ${dropped} ${sys.keepWhat ? sys.keepWhat(step) : ""}`.trim());
-      if (step.prompts) promptEl.textContent = "";
+      if (step.prompts || step.phasePrompts) promptEl.textContent = "";
       if (oneCh) {
         if (tracing) {  // a blocking command: a newline ends it
           await link.writeText("\n");
@@ -1357,12 +1383,28 @@ async function record(step, index, li) {
       $("st-save").textContent = `${recordings.length} recording(s) ready to save.`;
     },
   };
+  // Timed prompts (Sanwa positions): shown large, logged as "@mark <ms> <text>";
+  // the step's from its start, or each phase's from the phase start (phasePrompts)
+  const showPrompts = (list) => {
+    clearTimeout(promptTimer);
+    const next = (i) => {
+      if (stopped || i >= list.length) return;
+      const [secs, text] = list[i];
+      promptEl.textContent = `${i + 1}/${list.length}: ${text}`;
+      rec.lines.push(`@mark ${Math.round(performance.now() - t0)} ${text}`);
+      promptTimer = setTimeout(() => next(i + 1), secs * 1000);
+    };
+    next(0);
+  };
   // Commands in phases (Sanwa raw: rssitrace, then sync word pairs in turn):
   // startPhase() sends a phase's commands, its end comes in { end }
   const phases = oneCh && sys.phases && !step.survey ? sys.phases(step) : null;
   const startPhase = async (ph) => {
     const done = ph.until ? new Promise((r) => (phaseWait = { prefix: ph.until, resolve: r })) : null;
     tracing = !!ph.blocking;
+    curPhase = ph;
+    phaseHits = 0;
+    if (ph.prompts && step.phasePrompts) showPrompts(ph.prompts);
     // After a restart (before or during this phase), the stick's settings
     // first, then the phase's commands again (once)
     for (let pass = 0; pass < 2; pass++) {
@@ -1439,17 +1481,7 @@ async function record(step, index, li) {
     return;
   }
   if (!stopped) timer = setTimeout(() => running && running.stop(), step.secs * 1000);
-  // Timed prompts (Sanwa positions): shown large, logged as "@mark <ms> <text>"
-  if (!stopped && step.prompts) {
-    const next = (i) => {
-      if (stopped || i >= step.prompts.length) return;
-      const [secs, text] = step.prompts[i];
-      promptEl.textContent = `${i + 1}/${step.prompts.length}: ${text}`;
-      rec.lines.push(`@mark ${Math.round(performance.now() - t0)} ${text}`);
-      promptTimer = setTimeout(() => next(i + 1), secs * 1000);
-    };
-    next(0);
-  }
+  if (!stopped && step.prompts && !step.phasePrompts) showPrompts(step.prompts);
 }
 
 // A .zip with one file: deflated where the browser has CompressionStream
