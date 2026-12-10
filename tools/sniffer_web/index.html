@@ -53,6 +53,10 @@
   "@fhcode ... cand=-1"; up to 120 s, ended once every missing code is
   found), then one fhtx part with the codes found; a map without missing
   codes: the fhtx part only. Maps: "b0" = the header's first bit (page 19).
+  Sanwa bind steps (page 20): step 9 = the follow step's lines while the
+  receiver is bound to the transmitter; step 10 = per part (A, B, C: shift
+  1, 2, 0) "@map <json>" (the made-up ID's generated map, with "shift" and
+  "part"), fhtab / fhhop answers, "@ok fhtx ...", "@fhsweep", "@end fhtx".
 -->
 <style>
 :root {
@@ -215,7 +219,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "19";
+const PAGE_VERSION = "20";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -391,12 +395,81 @@ const sanwaFind = (step) => {
     send,
   ];
 };
+// FHSS-1 from the ID alone (doc/sanwa/README.md): the 32 header bits (b0 +
+// 31) give c = (B0 ^ B1 ^ B2 ^ B3) & 63, bytes LSB first; hop order x' = 13 x
+// + c mod 64, x >= 51 skipped, channel 14 + x; code SANWA_CODE_TABLE[x +
+// shift] (shift 0 for the RDS 8000 and Aero #2, 2 for Aero #1; table known
+// for x 0..52, so shift 0..2). The rule from ID to shift is what step 10 looks for
+const SANWA_CODE_TABLE = ["939c4e141a39cfe6", "c30e01160e3206ba", "4c979dbfb83db5be",
+  "7d2d4954d08040c1", "d0d28ebc822fe3b4", "c92c069386b99ed7", "83f7a82d7a4464d3",
+  "0c5d24309fca6dbd", "b6f2e61b805a36b4", "5f303b569645f4a1", "9e08d1ae595ee8f0",
+  "3f2c4eaa71487ac9", "8817133b2dbf06d6", "42ae9c1cda6705f6", "03bc6e8aefbdfef8",
+  "c0908fbb7c8e2b8e", "17ff9e213690c782", "501433def17895ad", "9b75f7e0148db580",
+  "38b331ab2478a6bd", "8069268008f849e7", "8817133b2dbf06d6", "f1943021a11c88a9",
+  "bf5498b9b7305a88", "4c979dbfb83db5be", "7d2d4954d08040c1", "bc5d9a5bee7f42eb",
+  "f6ce0d12e366a694", "35d1fc9723d4c988", "0c5d24309fca6dbd", "b6f2e61b805a36b4",
+  "24f5ddf87a7774e7", "0c3cfaf9f0f210c9", "e1d631265fbd4093", "8817133b2dbf06d6",
+  "42ae9c1cda6705f6", "3d707c94dc84ad95", "f4da06dbbf4e6fb3", "dc68089997aeaf8c",
+  "501433def17895ad", "9b75f7e0148db580", "1e6af037527b11d4", "939c4e141a39cfe6",
+  "c30e01160e3206ba", "f1943021a11c88a9", "bf5498b9b7305a88", "62f52baafc33bfaf",
+  "c92c069386b99ed7", "e08301faab3e8fac", "f6ce0d12e366a694", "35d1fc9723d4c988",
+  "405632d90fd95d97", "9e08d1ae595ee8f0"];
+const sanwaC = (bits32) => {
+  let x = 0;
+  for (let k = 0; k < 4; k++)
+    for (let p = 0; p < 8; p++) x ^= Number(bits32[8 * k + p]) << p;
+  return x & 63;
+};
+const sanwaGenMap = (name, b0, header, shift, period_ns) => {
+  const c = sanwaC(b0 + header), hops = [];
+  for (let x = 0, n = 0; n < 51; n++) {
+    hops.push([14 + x, SANWA_CODE_TABLE[x + shift]]);
+    do x = (13 * x + c) % 64; while (x >= 51);
+  }
+  return { name, period_ns, b0, header, shift, hops };
+};
+// Bind with the transmitter's bind procedure while the stick follows it
+// (step 9, the follow step's commands): does the transmitter send anything
+// else while binding (other frames, other channels: the follower loses it)?
+const SANWA_BIND_PROMPTS = [
+  [15, "Transmitter ON, sticks centred, 1 to 2 m from the stick, receiver OFF: the stick is finding the transmitter"],
+  [45, "Now bind the receiver to the transmitter as you usually do (receiver's bind button while you switch it on, then the transmitter's bind button, as its manual says)"],
+  [20, "Done: switch the receiver off and on again normally. Do the servos follow the transmitter?"],
+  [10, "Hands off, transmitter on"],
+];
+// Bind the receiver to the stick (step 10, fhtx): a made-up ID (the RDS
+// 8000's header with byte 1 changed: c = 41, where the shift rules
+// disagree: (c >> 4) - 1 = 1, 2 (c >> 5) = 2), the stick sending as it in
+// three parts with shift 1, 2, then 0; the receiver bound afresh in each.
+// Binds with one shift: the shift follows from the ID (which rule); with
+// all: the receiver takes it from the codes it hears (any shift goes); with
+// none: binding needs more than these frames (step 9)
+const SANWA_OWN_ID = { b0: 1, header: "0001110001010111010101110011000" };
+const SANWA_OWN_SHIFTS = [1, 2, 0];
+const SANWA_OWN_S = 75;
+const SANWA_OWN_PROMPTS = (part) => [
+  [25, `Part ${part}: switch the receiver OFF, then put it in bind mode (92224: hold its bind button while you switch it on). Keep the transmitter OFF`],
+  [20, "Let go of the bind button. When the receiver's light shows it has bound (or after 15 seconds), switch it off and on again normally"],
+  [SANWA_OWN_S - 45, `Watch the servos: do they move end to end one after the other? Write in the note what happened in part ${part}`],
+];
+const sanwaOwn = (step) => SANWA_OWN_SHIFTS.map((shift, k) => {
+  const part = "ABC"[k];
+  const m = sanwaGenMap(`own ID, shift ${shift}`, SANWA_OWN_ID.b0, SANWA_OWN_ID.header, shift, 23717555);
+  const cmds = [`fhtab ${m.hops.length}`, ...m.hops.map((h, i) => `fhhop ${i} ${h[0]} ${h[1]}`)];
+  return {
+    log: "@map " + JSON.stringify({ ...m, part }),
+    cmds: [...(k ? ["stop"] : []), ...cmds,
+           `fhtx ${SANWA_OWN_S} ${m.period_ns} 0x${parseInt(m.b0 + m.header, 2).toString(16)} 1`],
+    until: "@end fhtx", secs: SANWA_OWN_S + 5, blocking: true, setup: cmds, prompts: SANWA_OWN_PROMPTS(part),
+  };
+});
 // Raw captures with the sync pairs in turn for secs, after the given commands.
 // setup: the commands that set the stick up for a phase again after a restart
 const sanwaRaw = (first, secs, setup) => Array.from({ length: Math.max(1, Math.round(secs / SANWA_HOP_S)) },
   (_, k) => ({ cmds: [...(k ? ["stop"] : first), `sync ${SANWA_SYNCS[k % SANWA_SYNCS.length]}`, SANWA_RAW],
                secs: SANWA_HOP_S, setup }));
 const SANWA_PHASES = (step) => {
+  if (step.own) return sanwaOwn(step);
   if (step.map) return step.find ? sanwaFind(step) : step.clone ? sanwaClone(step) : sanwaFollow(step);
   if (step.sweep) {
     // each channel: its hop time (rssitrace), then raw captures, one hop cycle each
@@ -572,6 +645,13 @@ const SYSTEMS = {
         packetsWhat: "missing hops learnt", phasePrompts: true, endWithPhases: true,
         secs: 5 + SANWA_FIND_S + 12 + SANWA_FIND_OFF_S + SANWA_FIND_TX_S + 5,
         what: "Only with a receiver linked (bound) to this transmitter. Choose the transmitter's hop map below. Servos in the receiver as in step 7 (no motor or speed controller), receiver about 1 m from the stick. If the map still misses hops, start with the TRANSMITTER ON, close to the stick: for up to two minutes the stick follows it and learns those hops, and moves on as soon as it has them all. Then switch the transmitter off when asked (the receiver stays on): the stick sends as the transmitter for one minute, on every hop. The maps on this page are complete now: with them the stick starts sending at once, so switch the transmitter off when asked. Watch the servos and the receiver's light and write in the note what you saw." },
+      { title: "Bind a receiver while the stick follows the transmitter (FHSS-1)", packet: "@fh ", mapSel: true,
+        secs: 10 + SANWA_BIND_PROMPTS.reduce((t, p) => t + p[0], 0), prompts: SANWA_BIND_PROMPTS,
+        what: "Only with a receiver you can bind. Choose the transmitter's hop map below. Transmitter on, 1 to 2 m from the stick, receiver off. Follow the instructions that appear here: the stick follows the transmitter while you bind the receiver to it the usual way, to see whether the transmitter sends anything different while binding." },
+      { title: "Bind the receiver to the stick (FHSS-1, own ID)", packet: "@fhsweep ", own: true,
+        packetsWhat: "stick moves sent", phasePrompts: true, endWithPhases: true,
+        secs: 10 + SANWA_OWN_SHIFTS.length * (SANWA_OWN_S + 5),
+        what: "Only with a receiver you can bind, servos plugged in (no motor or speed controller). TRANSMITTER OFF the whole time. The stick sends as a transmitter that doesn't exist (its own ID), in three parts of 75 seconds; in each part you bind the receiver to the stick afresh, following the instructions that appear here, then check whether the servos move. Write in the note what happened in each part. Afterwards, bind the receiver to your transmitter again." },
     ],
   },
 };
@@ -1404,6 +1484,7 @@ async function record(step, index, li) {
     tracing = !!ph.blocking;
     curPhase = ph;
     phaseHits = 0;
+    if (ph.log) rec.lines.push(ph.log);
     if (ph.prompts && step.phasePrompts) showPrompts(ph.prompts);
     // After a restart (before or during this phase), the stick's settings
     // first, then the phase's commands again (once)
