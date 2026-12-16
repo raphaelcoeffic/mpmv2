@@ -57,6 +57,11 @@
   receiver is bound to the transmitter; step 10 = per part (A, B, C: shift
   1, 2, 0) "@map <json>" (the made-up ID's generated map, with "shift" and
   "part"), fhtab / fhhop answers, "@ok fhtx ...", "@fhsweep", "@end fhtx".
+  Sanwa bind signal step (page 21, sniffer 13): the follow step's lines plus,
+  each time the transmitter leaves its hops, "@fhgap ..." then RSSI sweep
+  hits "@fhgs <us> <ch> <dBm> [hop]" (part A) or raw captures "@fhgraw <us> <ch>
+  rssi= sync= <hex>" (part B), "@fhgapend ...", "@fhgapon <hop> from=<hop>";
+  part B starts with "@gapch <channels>" (the busiest in part A's sweeps).
 -->
 <style>
 :root {
@@ -219,7 +224,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "20";
+const PAGE_VERSION = "21";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -463,6 +468,60 @@ const sanwaOwn = (step) => SANWA_OWN_SHIFTS.map((shift, k) => {
     until: "@end fhtx", secs: SANWA_OWN_S + 5, blocking: true, setup: cmds, prompts: SANWA_OWN_PROMPTS(part),
   };
 });
+// The transmitter's bind signal (step 11, sniffer 13: fhgap). Step 9: the
+// bind button makes the transmitter leave its hops for ~0.57 s (24 hops),
+// its hop clock running on; step 10: a receiver in bind mode ignores normal
+// frames. The stick follows the transmitter; each time 2 hops in a row are
+// missed it surveys for SANWA_GAP_MS: part A sweeps the band (RSSI, every
+// channel at or above -SANWA_GAP_DBM: @fhgs), part B takes raw captures on
+// part A's busiest channels (@fhgraw), then follows on
+const SANWA_GAP_MS = 700, SANWA_GAP_DBM = 65, SANWA_PRESS_S = 12, SANWA_GAP_FIND_S = 15;
+const SANWA_GAP_PRESSES = [6, 8];
+const SANWA_GAP_FALLBACK = [20];  // old step-5 recordings: odd weak captures there
+// Bluetooth LE advertising (2402, 2426, 2480 MHz: phones nearby): busy in
+// every survey, taken only when fewer than 3 other channels are
+const SANWA_GAP_BLE = [1, 25, 79];
+const sanwaGapPrompts = (part, n) => [
+  [SANWA_GAP_FIND_S, `Part ${part}: transmitter ON, sticks centred, 1 to 2 m from the stick, receiver OFF. The stick is finding the transmitter`],
+  ...Array.from({ length: n }, (_, i) => [SANWA_PRESS_S,
+    `Press ${i + 1} of ${n}: press the transmitter's bind button once, now. The counter below should go up by one within a few seconds; if it doesn't, put the receiver in bind mode as usual and press again`]),
+];
+// Part A's busiest channels: per channel the sweep hits' dB above the
+// level summed (a neighbour hears a signal too, weaker; hits tagged "hop" =
+// the transmitter back on its hops left out), each the highest within 2
+// channels, up to 3 (Bluetooth advertising channels last)
+function sanwaGapChannels(lines) {
+  const hits = new Map();
+  for (const l of lines) {
+    const m = l.match(/^@fhgs \d+ (\d+) (-?\d+)( hop)?/);
+    if (m && !m[3]) hits.set(Number(m[1]), (hits.get(Number(m[1])) || 0) + Number(m[2]) + SANWA_GAP_DBM + 1);
+  }
+  const n = (c) => hits.get(c) || 0;
+  const ble = (c) => SANWA_GAP_BLE.includes(c);
+  const peaks = [...hits.keys()].filter((c) => [-2, -1, 1, 2].every((d) => n(c) >= n(c + d)))
+    .sort((a, b) => ble(a) - ble(b) || n(b) - n(a));
+  const picked = [];
+  for (const c of peaks) if (picked.length < 3 && picked.every((p) => Math.abs(p - c) > 2)) picked.push(c);
+  return picked.length ? picked : SANWA_GAP_FALLBACK;
+}
+const sanwaGap = (step) => {
+  const m = step.map, hops = m.hops;
+  const start = Math.max(0, hops.findIndex((h) => h && h[1]));
+  const table = [`fhtab ${hops.length}`];
+  hops.forEach((h, i) => { if (h && h[0] != null && h[1]) table.push(`fhhop ${i} ${h[0]} ${h[1]}`); });
+  return SANWA_GAP_PRESSES.map((n, k) => {
+    const secs = SANWA_GAP_FIND_S + n * SANWA_PRESS_S + 3;
+    const fhrx = `fhrx ${secs} ${m.period_ns} 162 ${start}`;
+    const sweep = `fhgap 1 ${SANWA_GAP_MS} ${SANWA_GAP_DBM} 0 82`;
+    const raw = (lines) => `fhgap 2 ${SANWA_GAP_MS} ${SANWA_GAP_DBM} ${sanwaGapChannels(lines).join(" ")}`;
+    return {
+      ...(k ? { log: (lines) => `@gapch ${sanwaGapChannels(lines).join(" ")}` } : {}),
+      cmds: k ? (lines) => ["stop", raw(lines), fhrx] : [...table, sweep, fhrx],
+      until: "@end fhrx", secs: secs + 10, blocking: true, setup: k ? table : [],
+      prompts: sanwaGapPrompts("AB"[k], n),
+    };
+  });
+};
 // Raw captures with the sync pairs in turn for secs, after the given commands.
 // setup: the commands that set the stick up for a phase again after a restart
 const sanwaRaw = (first, secs, setup) => Array.from({ length: Math.max(1, Math.round(secs / SANWA_HOP_S)) },
@@ -470,6 +529,7 @@ const sanwaRaw = (first, secs, setup) => Array.from({ length: Math.max(1, Math.r
                secs: SANWA_HOP_S, setup }));
 const SANWA_PHASES = (step) => {
   if (step.own) return sanwaOwn(step);
+  if (step.gap) return sanwaGap(step);
   if (step.map) return step.find ? sanwaFind(step) : step.clone ? sanwaClone(step) : sanwaFollow(step);
   if (step.sweep) {
     // each channel: its hop time (rssitrace), then raw captures, one hop cycle each
@@ -652,6 +712,10 @@ const SYSTEMS = {
         packetsWhat: "stick moves sent", phasePrompts: true, endWithPhases: true,
         secs: 10 + SANWA_OWN_SHIFTS.length * (SANWA_OWN_S + 5),
         what: "Only with a receiver you can bind, servos plugged in (no motor or speed controller). TRANSMITTER OFF the whole time. The stick sends as a transmitter that doesn't exist (its own ID), in three parts of 75 seconds; in each part you bind the receiver to the stick afresh, following the instructions that appear here, then check whether the servos move. Write in the note what happened in each part. Afterwards, bind the receiver to your transmitter again." },
+      { title: "Catch the transmitter's bind signal (FHSS-1)", packet: "@fhgap ", mapSel: true, gap: true,
+        packetsWhat: "bind signals caught", phasePrompts: true, endWithPhases: true,
+        secs: 10 + SANWA_GAP_PRESSES.reduce((t, n) => t + SANWA_GAP_FIND_S + n * SANWA_PRESS_S + 13, 0),
+        what: "Choose the transmitter's hop map below. Transmitter on, 1 to 2 m from the stick, receiver off (no receiver needed, unless the transmitter's bind button does nothing without one). In two parts the stick follows the transmitter, and each time you press the transmitter's bind button it uses the half second the transmitter leaves its channels to look for its bind signal: part A listens to the whole band, part B records on the channels part A found. Press the bind button once each time you are asked, and write in the note whether you needed the receiver in bind mode." },
     ],
   },
 };
@@ -1066,8 +1130,9 @@ async function afterConnect() {
 // rxraw carrier sense, sync alt word, rssitrace, 8: rxraw 1400, rssitrace t0=,
 // 9: watchdog, "# mpm-v2 bench ready reset=" after a restart, 10: fhrx
 // follower with code search, Sanwa FHSS-1), 11: fhtx sends real FHSS-1
-// frames (clone test), 12: fhrx raw (codes of the missing hops)
-const SNIFFER_VERSION = 12;
+// frames (clone test), 12: fhrx raw (codes of the missing hops), 13: fhgap
+// (surveys while the transmitter leaves its hops: Sanwa bind)
+const SNIFFER_VERSION = 13;
 async function sniffingWorks() {
   if (Number((bench.info.match(/sniffer=(\d+)/) || [])[1] || 0) < SNIFFER_VERSION) return false;
   try {
@@ -1484,15 +1549,16 @@ async function record(step, index, li) {
     tracing = !!ph.blocking;
     curPhase = ph;
     phaseHits = 0;
-    if (ph.log) rec.lines.push(ph.log);
+    if (ph.log) rec.lines.push(typeof ph.log === "function" ? ph.log(rec.lines) : ph.log);
     if (ph.prompts && step.phasePrompts) showPrompts(ph.prompts);
     // After a restart (before or during this phase), the stick's settings
     // first, then the phase's commands again (once)
+    const phCmds = typeof ph.cmds === "function" ? ph.cmds(rec.lines) : ph.cmds;
     for (let pass = 0; pass < 2; pass++) {
-      let cmds = ph.cmds;
+      let cmds = phCmds;
       if (restarted) {
         restarted = false;
-        cmds = [...(ph.setup || []), ...ph.cmds.filter((c) => c !== "stop")];
+        cmds = [...(ph.setup || []), ...phCmds.filter((c) => c !== "stop")];
       }
       for (const c of cmds) {
         if (stopped || restarted) break;
