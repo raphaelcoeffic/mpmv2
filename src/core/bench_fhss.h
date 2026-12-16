@@ -65,6 +65,39 @@ typedef void (*dsss_hop_print_t)(const char* fmt, ...);
 //          init_us=<radio_init> ok|no <capture hex>
 // and a code as @fhcode with cand=-1. The table keeps the codes (fhtx after
 // fhrx sends on those hops too).
+// Gap survey (dsss_hop_gap, set before the run; Sanwa bind: the transmitter
+// leaves its hops for ~0.57 s while it sends something else): locked, after
+// FHSS_GAP_MISSES hops with a code missed in a row (and a frame since the
+// last survey), for gap.ms:
+//   @fhgap <hop> <t: micros() at the survey start> mode=<1|2> misses=<n>
+// mode 1: RSSI sweeps of channels first..last (each: tune, RX, the RSSI's
+// maximum over FHSS_GAP_DWELL_US once valid); every channel reading at or
+// above gap.dbm kept (FHSS_GAP_HITS at most) and printed after the survey:
+//   @fhgs <us since the survey start> <ch> <dBm> [hop]
+// (hop: within 2 channels of the hop the transmitter's clock is at, while
+// its frame would be on air: the transmitter back on its hops)
+// mode 2: raw captures on chs[] in turn (8-bit sync pairs as raw mode,
+// carrier sense at gap.dbm, RADIO_MAX_PKT_LEN bytes; a capture that doesn't
+// come within FHSS_GAP_RAW_WAIT_US of the carrier sense: the next channel),
+// at most gap.max_raw printed:
+//   @fhgraw <us since the survey start> <ch> rssi=<dBm> sync=<w>/<alt> <hex>
+// then, both modes:
+//   @fhgapend sweeps=<n> sweep_us=<per sweep> hits=<n> lost=<hits not kept>
+//             raws=<n>
+//   @fhgapon <hop> from=<hop of the survey>
+// following on at that hop, the first the transmitter's clock leaves time for.
+#define FHSS_GAP_MISSES 2
+#define FHSS_GAP_CHS 8
+typedef struct {
+  uint8_t mode;       // 0: off, 1: RSSI sweep, 2: raw captures
+  uint16_t ms;        // survey length
+  int8_t dbm;         // kept / carrier sense level
+  uint8_t first, last;  // mode 1
+  uint8_t chs[FHSS_GAP_CHS], n_chs;  // mode 2
+  uint8_t max_raw;    // mode 2: captures printed per survey
+} dsss_hop_gap_t;
+extern dsss_hop_gap_t dsss_hop_gap;
+
 typedef struct {
   uint32_t secs;        // 0: until stopped
   uint32_t period_ns;   // hop period, first guess

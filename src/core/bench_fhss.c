@@ -32,8 +32,15 @@
 #define FHSS_RAW_PHASE_SYMBOLS 48
 #define FHSS_RAW_MIN_AGREE 40
 
+// Gap survey: RSSI dwell per channel once valid, hits kept, a raw capture's
+// wait for its sync after the carrier sense
+#define FHSS_GAP_DWELL_US 100
+#define FHSS_GAP_HITS 600
+#define FHSS_GAP_RAW_WAIT_US 15000
+
 dsss_hop_t dsss_hop_table[FHSS_HOPS];
 uint8_t dsss_hop_count;
+dsss_hop_gap_t dsss_hop_gap;
 uint64_t dsss_hop_cand[FHSS_CANDS];
 uint8_t dsss_hop_cand_count;
 // Code search: tries so far on each hop whose code is not known, and its
@@ -416,6 +423,135 @@ static bool _raw_hop(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print, uint8
   return run;
 }
 
+static void _print_hex(dsss_hop_print_t print, const uint8_t* data, uint16_t len)
+{
+  static const char digits[] = "0123456789abcdef";
+  char hex[2 * 96 + 1];
+  for (uint16_t i = 0; i < len; i += 96) {
+    uint16_t m = len - i < 96 ? len - i : 96;
+    for (uint16_t k = 0; k < m; k++) {
+      hex[2 * k] = digits[data[i + k] >> 4];
+      hex[2 * k + 1] = digits[data[i + k] & 0xF];
+    }
+    hex[2 * m] = 0;
+    print("%s", hex);
+  }
+}
+
+// A survey reading at t on ch: within 2 channels of a hop's while its frame
+// would be on air (the transmitter back on its hops; hop k ends at t_pred)
+static bool _on_hop(uint8_t k, uint32_t t, uint8_t ch, uint32_t t_pred, uint32_t period_ns,
+                    const dsss_hop_rx_cfg_t* cfg)
+{
+  int32_t dt = (int32_t)(t - t_pred);
+  if (dt <= 0) return false;
+  uint32_t p = period_ns / 1000, n = (dt + p - 1) / p;
+  int32_t to_end = (int32_t)(n * p) - dt;  // before hop k + n's frame end
+  if (to_end > 64 * cfg->frame_bits + FHSS_RX_LEAD_US) return false;
+  int d = (int)dsss_hop_table[(k + n) % dsss_hop_count].ch - ch;
+  return d >= -2 && d <= 2;
+}
+
+// Gap survey (bench_fhss.h) from now for dsss_hop_gap.ms. False: stopped
+static bool _gap_survey(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print, uint8_t k,
+                        uint16_t missed, uint32_t t_stop, uint32_t t_pred, uint32_t period_ns)
+{
+  typedef struct {
+    uint32_t t;
+    uint8_t ch;
+    int8_t dbm;
+    bool hop;
+  } hit_t;
+  static hit_t hits[FHSS_GAP_HITS];
+  const dsss_hop_gap_t* g = &dsss_hop_gap;
+  uint32_t t0 = micros(), end = t0 + 1000u * g->ms;
+  uint32_t sweeps = 0, n = 0, lost = 0, raws = 0, t_sweeps = 0;
+  bool run = true;
+  print("@fhgap %u %lu mode=%u misses=%u\r\n", k, t0, g->mode, missed);
+  radio_rx_stop();
+  if (g->mode == 1) {
+    while (run && micros_before(end)) {
+      uint32_t ts = micros();
+      for (uint8_t ch = g->first; ch <= g->last && micros_before(end); ch++) {
+        if (_stopped(cfg) || (cfg->secs && micros_after(t_stop))) {
+          run = false;
+          break;
+        }
+        uint32_t t = micros() - t0;
+        if (radio_set_frequency(_khz(ch)) != RADIO_OK || radio_rx_start(RADIO_MAX_PKT_LEN) != RADIO_OK)
+          continue;
+        int8_t max = RADIO_RSSI_NONE;
+        uint32_t w0 = micros(), valid = 0;
+        while (micros() - w0 < 1000) {
+          int8_t r = radio_rssi();
+          if (r == RADIO_RSSI_NONE) {
+            if (valid) break;  // RX ended (a packet)
+            continue;
+          }
+          if (!valid) valid = micros();
+          if (r > max) max = r;
+          if (micros() - valid >= FHSS_GAP_DWELL_US) break;
+        }
+        if (max != RADIO_RSSI_NONE && max >= g->dbm) {
+          if (n < FHSS_GAP_HITS) hits[n++] = (hit_t){t, ch, max, _on_hop(k, t0 + t, ch, t_pred, period_ns, cfg)};
+          else lost++;
+        }
+      }
+      radio_rx_stop();
+      if (run && micros_before(end)) {
+        sweeps++;
+        t_sweeps += micros() - ts;
+      }
+    }
+    for (uint32_t i = 0; i < n; i++)
+      print("@fhgs %lu %u %d%s\r\n", hits[i].t, hits[i].ch, hits[i].dbm, hits[i].hop ? " hop" : "");
+  } else if (g->mode == 2 && g->n_chs) {
+    radio_phy_t phy = _phy_sync(0, 8);
+    bool ok = radio_init(&phy) == RADIO_OK;
+    for (uint32_t i = 0; ok && run && micros_before(end) && raws < g->max_raw; i++) {
+      uint8_t ch = g->chs[i % g->n_chs];
+      const uint8_t* sync = _raw_syncs[(i / g->n_chs) % FHSS_RAW_SYNCS];
+      radio_set_sync_word(0, sync[0]);
+      radio_set_rx_sync_alt(sync[1]);
+      if (radio_set_frequency(_khz(ch)) != RADIO_OK || radio_rx_start_cs(RADIO_MAX_PKT_LEN, g->dbm) != RADIO_OK)
+        continue;
+      // Carrier sense until the end, then the capture's wait for its sync
+      uint32_t wait_end = end;
+      bool got = false, sensed = false;
+      while (micros_before(wait_end)) {
+        if (_stopped(cfg) || (cfg->secs && micros_after(t_stop))) {
+          run = false;
+          break;
+        }
+        radio_poll();
+        if (radio_receive(&_pkt)) {
+          got = true;
+          break;
+        }
+        if (!sensed && radio_rssi() != RADIO_RSSI_NONE) {  // the RX command runs: busy seen
+          sensed = true;
+          wait_end = micros() + FHSS_GAP_RAW_WAIT_US;
+        }
+      }
+      radio_rx_stop();
+      if (!got) continue;
+      raws++;
+      print("@fhgraw %lu %u rssi=%d sync=%02x/%02x ", _pkt.timestamp_us - t0, ch, _pkt.rssi, sync[0], sync[1]);
+      _print_hex(print, _pkt.data, _pkt.len);
+      print("\r\n");
+    }
+    radio_set_rx_sync_alt(0);
+    phy = _phy(0);
+    radio_init(&phy);
+  }
+  // A survey that ended before its time (stopped) still prints its end
+  while (run && micros_before(end))
+    if (_stopped(cfg) || (cfg->secs && micros_after(t_stop))) run = false;
+  print("@fhgapend sweeps=%lu sweep_us=%lu hits=%lu lost=%lu raws=%lu\r\n", sweeps,
+        sweeps ? t_sweeps / sweeps : 0, n, lost, raws);
+  return run;
+}
+
 void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print)
 {
   uint8_t hops = dsss_hop_count;
@@ -482,7 +618,8 @@ void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print)
     print("@fhlock %u period_ns=%lu\r\n", wait_hop, period_ns);
     uint8_t k = wait_hop;
     uint32_t t_pred = _t_end(&f), frac = 0, since = 0;
-    uint16_t lost = 0;
+    uint16_t lost = 0, gap_misses = 0;
+    bool gap_armed = false;  // a frame since the lock or the last survey
     while (lost < hops) {
       _advance(&t_pred, &frac, period_ns);
       k = (k + 1) % hops;
@@ -563,11 +700,36 @@ void dsss_hop_rx_run(const dsss_hop_rx_cfg_t* cfg, dsss_hop_print_t print)
       }
       if (!got) {
         misses++;
+        // Coded hops missed in a row (the gap survey's trigger)
+        if (++gap_misses >= FHSS_GAP_MISSES && gap_armed && dsss_hop_gap.mode) {
+          gap_armed = false;
+          if (!_gap_survey(cfg, print, k, gap_misses, t_stop, t_pred, period_ns)) {
+            run = false;
+            break;
+          }
+          gap_misses = 0;
+          // On at the next hop the transmitter's clock still gives time for
+          uint32_t lead = 64u * cfg->frame_bits + FHSS_RX_LEAD_US + 1000;
+          uint8_t from = k;
+          for (;;) {
+            uint32_t t = t_pred, fr = frac;
+            _advance(&t, &fr, period_ns);
+            if (micros_before(t - lead)) break;
+            t_pred = t;
+            frac = fr;
+            k = (k + 1) % hops;
+            since++;
+          }
+          print("@fhgapon %u from=%u\r\n", (k + 1) % hops, from);
+          continue;
+        }
         lost++;
         continue;
       }
       frames++;
       lost = 0;
+      gap_misses = 0;
+      gap_armed = true;
       uint32_t t_end = _t_end(&f);
       int32_t d = (int32_t)(t_end - t_pred);
       _print_frame(print, t_end, k, ch, &f, true, d);

@@ -139,6 +139,10 @@
 //                                FHSS-1) over the table, blocking: @fh lines
 //                                (bench_fhss.h); raw 1: the hops without a
 //                                code from raw captures (@fhraw), no search
+//   fhgap <mode> [ms] [dbm] [...]  gap survey of the next fhrx runs (bench_fhss.h):
+//                                0 off, 1 [first] [last]: RSSI sweeps (@fhgs), 2
+//                                <ch>...: raw captures (@fhgraw), for ms (default
+//                                700) once 2 coded hops in a row are missed
 //   fhtx [secs] [period_ns] [header] [sweep] [E A T R 5 6 7 8]
 //                                FHSS-1 transmitter on that table (Sanwa
 //                                frames, bench_fhss.h), blocking
@@ -726,8 +730,9 @@ static void _print_chip()
 // "# mpm-v2 bench ready reset=<reason>" after a reset, 10 = fhrx follower
 // with code search (fhtab, fhhop, fhcand: Sanwa FHSS-1), 11 = fhtx sends
 // real FHSS-1 frames (32-bit header, values, sweep), 12 = fhrx raw: codes
-// of the hops without one from raw captures (@fhraw)
-#define BENCH_SNIFFER_VERSION 12
+// of the hops without one from raw captures (@fhraw), 13 = fhgap: RSSI
+// sweeps / raw captures while fhrx's transmitter leaves its hops (Sanwa bind)
+#define BENCH_SNIFFER_VERSION 13
 
 static void _cmd_info()
 {
@@ -2631,6 +2636,37 @@ static void _cmd_fhcand(char* args)
   _printf("@ok fhcand %lu cands=%u\r\n", i, dsss_hop_cand_count);
 }
 
+// Gap survey of the next fhrx runs (bench_fhss.h)
+static void _cmd_fhgap(char* args)
+{
+  dsss_hop_gap_t g = {0};
+  uint32_t mode = _number_or(&args, 0);
+  g.mode = mode;
+  g.ms = _number_or(&args, 700);
+  g.dbm = -(int)_number_or(&args, 65);
+  bool ok = mode <= 2 && g.ms > 0 && g.ms <= 2000;
+  if (mode == 1) {
+    g.first = _number_or(&args, 0);
+    g.last = _number_or(&args, 82);
+    ok = ok && g.first <= g.last && g.last <= 82;
+  } else if (mode == 2) {
+    uint32_t ch;
+    g.max_raw = 16;
+    while (g.n_chs < FHSS_GAP_CHS && _number(&args, &ch)) {
+      if (ch > 82) ok = false;
+      g.chs[g.n_chs++] = ch;
+    }
+    ok = ok && g.n_chs;
+  }
+  if (!ok) {
+    _print("@err usage: fhgap 0 | fhgap 1 [ms] [-dBm] [first] [last] | fhgap 2 [ms] [-dBm] <ch> [ch...]\r\n");
+    return;
+  }
+  dsss_hop_gap = g;
+  _printf("@ok fhgap mode=%u ms=%u dbm=%d first=%u last=%u chs=%u\r\n", g.mode, g.ms, g.dbm, g.first,
+          g.last, g.n_chs);
+}
+
 // Preamble-less 64-chip DSSS follower (bench_fhss.c), blocking
 static void _cmd_fhrx(char* args)
 {
@@ -3259,6 +3295,7 @@ static void _process_line(char* line)
   else if (!strcmp(cmd, "fhtab")) _cmd_fhtab(args);
   else if (!strcmp(cmd, "fhhop")) _cmd_fhhop(args);
   else if (!strcmp(cmd, "fhcand")) _cmd_fhcand(args);
+  else if (!strcmp(cmd, "fhgap")) _cmd_fhgap(args);
   else if (!strcmp(cmd, "fhrx")) _cmd_fhrx(args);
   else if (!strcmp(cmd, "fhtx")) _cmd_fhtx(args);
   else if (!strcmp(cmd, "edscan")) _cmd_edscan(args);
