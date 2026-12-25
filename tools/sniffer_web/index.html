@@ -48,13 +48,14 @@
   "@fhlost ...", "@fhcode ..." and "@end fhrx ..." (src/core/bench_fhss.h).
   Sanwa clone step (sniffer 11): "@map <json>", fhtab / fhhop answers, then
   per part "@ok fhtx ... header=<32 bits hex>", "@fhsweep <word>" lines, "@end fhtx ...".
-  Maps: "b0" = the header's first bit (page 19). Sanwa close-up bind step
-  (page 23, sniffer 13): "@map <json>", "@part A", fhtab / fhhop answers,
-  "@ok fhgap mode=1 ...", the follow step's lines plus, each time the
-  transmitter leaves its hops, "@fhgap ...", RSSI sweep hits "@fhgs <us>
-  <ch> <dBm> [hop]", "@fhgapend ...", "@fhgapon <hop> from=<hop>"; "@part B
-  <channels>" (part A's), "@ok fhgap mode=2 ...", the same with raw captures
-  "@fhgraw <us> <ch> rssi= sync= <hex>". The steps dropped in page 23 (link
+  Maps: "b0" = the header's first bit (page 19). Sanwa bind channel step
+  (page 24, sniffer 13): "@map <json>", per part "@part <A|B|C|D> <ch>";
+  A-C: fhtab / fhhop answers, "@ok fhgap mode=2 ...", the follow step's
+  lines plus, each time the transmitter leaves its hops, "@fhgap ...", raw
+  captures "@fhgraw <us> <ch> rssi= sync= <hex>", "@fhgapend ...",
+  "@fhgapon <hop> from=<hop>"; D: "@ok" answers to preset, ch, sync, rxraw,
+  "@raw ..." captures (-80 dBm or above kept), "@ok stop ..." per sync pair.
+  Page 23's step 7 (band sweeps, then raws on the channels found): git. The steps dropped in page 23 (link
   on one channel, learn missing hops, bind while following, own ID, bind
   signal, bind with the receiver in bind mode): page 22 in git.
 -->
@@ -219,7 +220,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "23";
+const PAGE_VERSION = "24";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -370,89 +371,60 @@ const sanwaTable = (m) => {
   m.hops.forEach((h, i) => { if (h && h[0] != null && h[1]) table.push(`fhhop ${i} ${h[0]} ${h[1]}`); });
   return { table, start: Math.max(0, m.hops.findIndex((h) => h && h[1])) };
 };
-// The transmitter's bind signal, close up (page 23, sniffer 13: fhgap).
-// Steps 9 to 12 (doc/sanwa/README.md): while its bind button is held the
-// transmitter leaves its hops (its hop clock running on), and a receiver in
-// bind mode reacts within ~0.3 s (step-12 video), yet nothing reached the
-// stick at -85 dBm 1 to 2 m away, where normal frames come in at -33..-42
-// dBm: the bind signal is ~50 dB weaker (low bind power?). Here the stick
-// sits next to the transmitter and the receiver, the button is held ~1 s,
-// each survey lasts SANWA_CLOSE_MS. Part A: band sweeps (fhgap 1) at
-// -SANWA_CLOSE_DBM; part B: raw captures (fhgap 2) on part A's channels
+// The bind channel (page 24, sniffer 13: fhgap). Page 23 step 7 (Dave,
+// doc/sanwa/README.md): while the transmitter's bind button is held, with a
+// receiver in bind mode, ch 0-2 (2401-2403 MHz, -44 dBm at ch 1 = 2402
+// MHz) is busy 14-20 ms into each 23.7 ms hop period of the transmitter's
+// clock (frame slot 0-10.2 ms), never in the frame slot; step 12 the same
+// (read as Bluetooth advertising, also on 2402 MHz); step 11 (no receiver
+// in bind mode) none. Who sends what: raw captures on SANWA_BIND_CH in four
+// parts. A: binds with the stick next to the receiver, transmitter 1-2 m
+// away; B: the same with the stick next to the transmitter (a capture's
+// level follows its sender, the transmitter's frames give its level); C:
+// transmitter presses with the receiver off (the transmitter alone); D:
+// receiver in bind mode, transmitter off (the receiver alone, plain raw
+// captures, no follower). A-C: fhgap 2 while the button is held
 const SANWA_CLOSE_MS = 2000, SANWA_CLOSE_DBM = 85, SANWA_CLOSE_FIND_S = 15, SANWA_CLOSE_PRESS_S = 25;
-const SANWA_CLOSE_PRESSES = 4, SANWA_CLOSE_CHS = 8;
-const SANWA_CLOSE_FALLBACK = [20], SANWA_CLOSE_BACK_US = 150000;
-// Bluetooth LE advertising (2402, 2426, 2480 MHz: phones nearby), taken last
-const SANWA_BLE = [1, 25, 79];
-// Part A's channels: per channel the dB over the level of the hits (sweeps
-// x level: a signal heard often and loud) before the transmitter was back on its hops (a signal sent while the
-// button is held; all hits if none were), "hop" hits out. Back: the first
-// "hop" hit followed within SANWA_CLOSE_BACK_US by "hop" hits 10 channels
-// apart or more (a fixed-channel signal is tagged "hop" too while the hop
-// the clock is at lies within 2 channels of it). A fixed-channel signal hits most sweeps; Wi-Fi beacons and the
-// transmitter's spill on its hops' neighbours spread over many channels.
-// Hits in 2 surveys at least; a strong signal reaches its neighbours in the
-// same sweeps: only channels whose mean hit level is the highest within 2
-// channels, ranked by that sum, up to SANWA_CLOSE_CHS (raw captures go
-// round them: a wide net), Bluetooth advertising channels last
-function sanwaCloseChannels(lines) {
-  const surveys = [];
-  let cur = null;
-  for (const l of lines) {
-    let m;
-    if (l.startsWith("@fhgap ")) surveys.push(cur = []);
-    else if (cur && (m = l.match(/^@fhgs (\d+) (\d+) (-?\d+)( hop)?/)))
-      cur.push([Number(m[1]), Number(m[2]), !!m[4], Number(m[3])]);
-    else if (cur && (m = l.match(/^@fhgapend sweeps=\d+ sweep_us=(\d+)/))) { cur.sweepUs = Number(m[1]) || 1; cur = null; }
-  }
-  const score = (early) => {
-    const sweeps = new Map(), seen = new Map(), dB = new Map();
-    surveys.forEach((s, k) => {
-      const hops = s.filter((h) => h[2]);
-      const back = !early ? Infinity : Math.min(...hops.filter(([t]) => {
-        const chs = hops.filter(([u]) => u >= t && u < t + SANWA_CLOSE_BACK_US).map((h) => h[1]);
-        return Math.max(...chs) - Math.min(...chs) >= 10;
-      }).map((h) => h[0]));
-      for (const [t, ch, hop, dbm] of s) {
-        if (hop || t >= back) continue;
-        dB.set(ch, (dB.get(ch) || 0) + dbm + SANWA_CLOSE_DBM + 1);
-        const key = `${k}/${Math.floor(t / (s.sweepUs || 33000))}`;
-        if (!sweeps.has(ch)) { sweeps.set(ch, new Set()); seen.set(ch, new Set()); }
-        sweeps.get(ch).add(key);
-        seen.get(ch).add(k);
-      }
-    });
-    // [dB over the level summed, mean dB over the level per sweep hit]
-    return new Map([...sweeps].filter(([c]) => seen.get(c).size >= 2)
-      .map(([c, v]) => [c, [dB.get(c), dB.get(c) / v.size]]));
-  };
-  let n = score(true);
-  if (!n.size) n = score(false);
-  const at = (c) => (n.get(c) || [0])[0], lvl = (c) => (n.get(c) || [0, -1])[1];
-  const ble = (c) => SANWA_BLE.includes(c);
-  const peaks = [...n.keys()].filter((c) => [-2, -1, 1, 2].every((d) => lvl(c) >= lvl(c + d)))
-    .sort((a, b) => ble(a) - ble(b) || at(b) - at(a));
-  const picked = [];
-  for (const c of peaks)
-    if (picked.length < SANWA_CLOSE_CHS && picked.every((q) => Math.abs(q - c) > 2)) picked.push(c);
-  return picked.length ? picked : SANWA_CLOSE_FALLBACK;
-}
-const sanwaClosePrompts = (part) => [
-  [SANWA_CLOSE_FIND_S, `Part ${part}: stick, transmitter antenna and receiver close together (within 10 cm). Transmitter ON, sticks centred, receiver OFF. The stick is finding the transmitter`],
+const SANWA_CLOSE_PRESSES = 4, SANWA_BIND_CH = 1;
+const SANWA_TXONLY_PRESSES = 3, SANWA_TXONLY_PRESS_S = 15;
+const SANWA_RXONLY_READY_S = 20, SANWA_RXONLY_S = 30;
+// Part D: the fhgap raw sync pairs (src/core/bench_fhss.c _raw_syncs: the
+// 64-chip codes), carrier sense at -SANWA_CLOSE_DBM; raws kept down to
+// SANWA_BIND_KEEP_DBM (the receiver at 10 cm, low power)
+const SANWA_BIND_SYNCS = ["84 fd", "83 fa", "56 e8", "7a d5", "bd f8"], SANWA_BIND_KEEP_DBM = -80;
+const SANWA_BIND_HOW = "switch the receiver off. Hold its bind button while you switch it on, let go after about 2 seconds (its light blinks slowly)";
+const sanwaBindPrompts = (part, where) => [
+  [SANWA_CLOSE_FIND_S, `Part ${part}: ${where}. Transmitter ON, sticks centred, receiver OFF. The stick is finding the transmitter`],
   ...Array.from({ length: SANWA_CLOSE_PRESSES }, (_, i) => [SANWA_CLOSE_PRESS_S,
-    `Bind ${i + 1} of ${SANWA_CLOSE_PRESSES}: switch the receiver off, then hold its bind button while you switch it on. Press the transmitter's bind button and HOLD it about one second, then let go. When the receiver has bound, let go of its button`]),
+    `Part ${part}, bind ${i + 1} of ${SANWA_CLOSE_PRESSES}: ${SANWA_BIND_HOW}. Then press the transmitter's bind button and hold it about one second. The receiver's light blinks rapidly, goes out, then stays on: bound`]),
 ];
 const sanwaClose = (step) => {
   const m = step.map, { table, start } = sanwaTable(m);
-  const secs = SANWA_CLOSE_FIND_S + SANWA_CLOSE_PRESSES * SANWA_CLOSE_PRESS_S + 3;
-  const fhrx = `fhrx ${secs} ${m.period_ns} 162 ${start}`;
-  const gap = (mode, rest) => `fhgap ${mode} ${SANWA_CLOSE_MS} ${SANWA_CLOSE_DBM} ${rest}`;
+  const gap = `fhgap 2 ${SANWA_CLOSE_MS} ${SANWA_CLOSE_DBM} ${SANWA_BIND_CH}`;
+  const follow = (part, presses, pressS, prompts, first) => {
+    const secs = SANWA_CLOSE_FIND_S + presses * pressS + 3;
+    return { log: `@part ${part} ${SANWA_BIND_CH}`,
+             cmds: [...(first ? table : ["stop"]), gap, `fhrx ${secs} ${m.period_ns} 162 ${start}`],
+             until: "@end fhrx", secs: secs + 10, blocking: true, setup: first ? [] : table, prompts };
+  };
+  const rxSetup = ["preset dsm", `ch ${SANWA_BIND_CH}`];
+  const nRaw = Math.round(SANWA_RXONLY_S / SANWA_HOP_S);
   return [
-    { log: "@part A", cmds: [...table, gap(1, "0 82"), fhrx],
-      until: "@end fhrx", secs: secs + 10, blocking: true, setup: [], prompts: sanwaClosePrompts("A") },
-    { log: (lines) => `@part B ${sanwaCloseChannels(lines).join(" ")}`,
-      cmds: (lines) => ["stop", gap(2, sanwaCloseChannels(lines).join(" ")), fhrx],
-      until: "@end fhrx", secs: secs + 10, blocking: true, setup: table, prompts: sanwaClosePrompts("B") },
+    follow("A", SANWA_CLOSE_PRESSES, SANWA_CLOSE_PRESS_S,
+           sanwaBindPrompts("A", "stick right next to the RECEIVER (within 10 cm), transmitter 1 to 2 m away"), true),
+    follow("B", SANWA_CLOSE_PRESSES, SANWA_CLOSE_PRESS_S,
+           sanwaBindPrompts("B", "now the stick right next to the TRANSMITTER's antenna (within 10 cm), receiver 1 to 2 m away"), false),
+    follow("C", SANWA_TXONLY_PRESSES, SANWA_TXONLY_PRESS_S, [
+      [SANWA_CLOSE_FIND_S, "Part C: stick next to the transmitter's antenna. Switch the RECEIVER OFF and leave it off. Transmitter ON, sticks centred. The stick is finding the transmitter"],
+      ...Array.from({ length: SANWA_TXONLY_PRESSES }, (_, i) => [SANWA_TXONLY_PRESS_S,
+        `Part C, press ${i + 1} of ${SANWA_TXONLY_PRESSES}: receiver OFF. Press the transmitter's bind button and hold it about one second`]),
+    ], false),
+    { log: `@part D ${SANWA_BIND_CH}`, cmds: ["stop", ...rxSetup], secs: SANWA_RXONLY_READY_S, setup: [],
+      prompts: [[SANWA_RXONLY_READY_S, `Part D: switch the TRANSMITTER OFF. Put the receiver right next to the stick (within 10 cm), then ${SANWA_BIND_HOW}. Leave it blinking`]] },
+    ...Array.from({ length: nRaw }, (_, k) => ({
+      cmds: [...(k ? ["stop"] : []), `sync ${SANWA_BIND_SYNCS[k % SANWA_BIND_SYNCS.length]}`, `rxraw 1400 ${SANWA_CLOSE_DBM}`],
+      secs: SANWA_HOP_S, setup: rxSetup,
+      ...(k ? {} : { prompts: [[SANWA_RXONLY_S, "Part D: transmitter OFF, receiver blinking in bind mode next to the stick: the stick listens (30 seconds). Afterwards bind the receiver to the transmitter again as usual"]] }) })),
   ];
 };
 // Raw captures with the sync pairs in turn for secs, after the given commands.
@@ -606,9 +578,9 @@ const SYSTEMS = {
     // noise or a neighbour channel's hop (file size: forum upload limits);
     // rssitrace bursts shorter than a hop too (Wi-Fi)
     keep: (line, step) => line.startsWith("@raw ")
-      ? sanwaLevel(line) >= (step.sweep ? SANWA_SWEEP_KEEP_DBM : SANWA_KEEP_DBM)
+      ? sanwaLevel(line) >= (step.close ? SANWA_BIND_KEEP_DBM : step.sweep ? SANWA_SWEEP_KEEP_DBM : SANWA_KEEP_DBM)
       : !line.startsWith("@burst ") || Number(line.split(" ")[2]) >= SANWA_BURST_US,
-    keepWhat: (step) => `@raw below ${step.sweep ? SANWA_SWEEP_KEEP_DBM : SANWA_KEEP_DBM} dBm` +
+    keepWhat: (step) => `@raw below ${step.close ? SANWA_BIND_KEEP_DBM : step.sweep ? SANWA_SWEEP_KEEP_DBM : SANWA_KEEP_DBM} dBm` +
       ` or @burst under ${SANWA_BURST_US} us`,
     modes: ["FHSS-1", "FHSS-2", "FHSS-3", "FHSS-4T", "FH4 / FH4T", "FH5", "Other (write it in the note)",
             "Don't know"],
@@ -631,10 +603,13 @@ const SYSTEMS = {
         packetsWhat: "stick moves sent (the stick sends ~40 frames/s, one per hop)",
         secs: 5 + SANWA_CLONE_PROMPTS.reduce((t, p) => t + p[0], 0), prompts: SANWA_CLONE_PROMPTS,
         what: "Only with a receiver linked (bound) to this transmitter. Choose the transmitter's hop map below. Switch the TRANSMITTER OFF. Plug servos into the receiver, no motor or speed controller (the throttle channel moves too), switch the receiver on, about 1 m from the stick. The stick then sends as that transmitter, in two parts of 50 seconds: watch the servos (and the receiver's light, if it has one) and write in the note what happened in each part." },
-      { title: "Bind, the stick next to the transmitter (FHSS-1)", packet: "@fhgap ", mapSel: true, close: true,
-        packetsWhat: "bind presses caught", phasePrompts: true, endWithPhases: true,
-        secs: 10 + 2 * (SANWA_CLOSE_FIND_S + SANWA_CLOSE_PRESSES * SANWA_CLOSE_PRESS_S + 13),
-        what: "Only with a receiver you can bind (servos not needed). Choose the transmitter's hop map below. About 4 minutes, two parts of four binds; follow the instructions that appear here. Put the stick, the transmitter's antenna and the receiver close together, within 10 cm: the transmitter seems to bind at very low power, too weak for the stick 1 to 2 m away. Bind the receiver as usual each time, but hold the transmitter's bind button for about one second: while it is held the stick listens to the whole band (part A), then records on the channels it found (part B). At the end the receiver is bound to your transmitter as before. Write in the note whether each bind worked and anything unusual." },
+      { title: "Bind: who sends on the bind channel (FHSS-1)", packet: "@fhgraw ", mapSel: true, close: true,
+        packetsWhat: "bind captures (parts A-C)", phasePrompts: true, endWithPhases: true,
+        secs: 10 + 2 * (SANWA_CLOSE_FIND_S + SANWA_CLOSE_PRESSES * SANWA_CLOSE_PRESS_S + 13) +
+              SANWA_CLOSE_FIND_S + SANWA_TXONLY_PRESSES * SANWA_TXONLY_PRESS_S + 13 + SANWA_RXONLY_READY_S + SANWA_RXONLY_S,
+        what: "Only with a receiver you can bind (servos not needed). Choose the transmitter's hop map below. About 7 minutes, four parts; follow the instructions that appear here. The stick records on the channel the last test found (2402 MHz) to tell what the transmitter sends from what the receiver sends. A and B: four binds each, as the receiver's manual says (its button only for the first 2 seconds), holding the transmitter's bind button about one second; in A the stick lies next to the receiver, in B next to the transmitter. C: three presses of the transmitter's bind button with the receiver off. D: the receiver alone in bind mode, transmitter off. Keep phones and other Bluetooth devices away from the stick: they use 2402 MHz too. At the end, bind the receiver to your transmitter again as usual. Write in the note whether each bind worked." },
+
+
     ],
   },
 };
