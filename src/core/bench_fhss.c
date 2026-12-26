@@ -20,6 +20,12 @@
 #define FHSS_WAIT_EXTRA_US 300000
 #define FHSS_TX_FRAME_BITS 164
 #define FHSS_TX_PREP_US 1500
+// Bind packet (Aero Sport 5 #2, doc/sanwa/README.md "The bind packet"): the
+// alternating chips are the preamble byte and the sync word
+#define FHSS_BIND_CH 1
+#define FHSS_BIND_CODE 0xC1EF15B45E2226CBULL
+#define FHSS_BIND_DELAY_US 1350
+#define FHSS_BIND_SYNC 0x55555555
 // A searched code is taken on a frame of this many bits at least
 #define FHSS_SEARCH_BITS 64
 // Raw captures (cfg->raw) on the hops without a code: carrier sense level,
@@ -41,6 +47,7 @@
 dsss_hop_t dsss_hop_table[FHSS_HOPS];
 uint8_t dsss_hop_count;
 dsss_hop_gap_t dsss_hop_gap;
+dsss_hop_bind_t dsss_hop_bind;
 uint64_t dsss_hop_cand[FHSS_CANDS];
 uint8_t dsss_hop_cand_count;
 // Code search: tries so far on each hop whose code is not known, and its
@@ -805,6 +812,22 @@ static void _put_chips(uint8_t* p, uint64_t v, uint8_t bytes)
   for (int b = 0; b < bytes; b++) p[b] = v >> (8 * (bytes - 1 - b));
 }
 
+// The bind packet's chips (after the sync word)
+static uint16_t _bind_chips(uint8_t* p, const uint8_t* packet)
+{
+  for (int i = 0; i < 8 * FHSS_BIND_BYTES; i++)
+    _put_chips(p + 8 * i, packet[i / 8] >> (i % 8) & 1 ? FHSS_BIND_CODE : ~FHSS_BIND_CODE, 8);
+  return 8 * 8 * FHSS_BIND_BYTES;
+}
+
+// Until FHSS_TX_PREP_US before at. False: stopped
+static bool _tx_wait_until(const dsss_hop_tx_cfg_t* cfg, uint32_t at)
+{
+  while (micros_before(at - FHSS_TX_PREP_US))
+    if (cfg->stop && cfg->stop()) return false;
+  return true;
+}
+
 void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
 {
   static uint8_t buf[4 + 8 * FHSS_TX_FRAME_BITS];
@@ -815,7 +838,10 @@ void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
     radio_off();
     return;
   }
-  uint32_t frames = 0, late = 0, frac = 0;
+  uint32_t frames = 0, late = 0, binds = 0, frac = 0;
+  const dsss_hop_bind_t* bind = &dsss_hop_bind;
+  uint32_t bind_ms = 1000u * bind->secs;
+  int32_t burst = -1;
   uint32_t t0 = micros(), t_stop = t0 + cfg->secs * 1000000;
   uint32_t at = t0 + 10000;
   uint8_t bits[(FHSS_TX_FRAME_BITS + 7) / 8];
@@ -823,23 +849,34 @@ void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
   int swept = -1;
   for (uint8_t k = 0;; k = (k + 1) % hops, _advance(&at, &frac, cfg->period_ns)) {
     if ((cfg->secs && micros_after(t_stop)) || (cfg->stop && cfg->stop())) break;
+    uint32_t run_ms = (at - t0) / 1000;
+    if (run_ms < bind_ms && run_ms % bind->every_ms < bind->on_ms) {
+      if ((int32_t)(run_ms / bind->every_ms) != burst) {
+        burst = run_ms / bind->every_ms;
+        print("@fhbind %lu\r\n", run_ms);
+      }
+      uint32_t bind_at = at + FHSS_BIND_DELAY_US;
+      if (!_tx_wait_until(cfg, bind_at)) break;
+      radio_tx_wait();
+      if (micros_after(bind_at)) late++;
+      radio_set_frequency(_khz(FHSS_BIND_CH));
+      uint16_t len = _bind_chips(buf, bind->packet);
+      radio_set_sync_word(FHSS_BIND_SYNC, 0);
+      radio_tx_start_at(buf, len, bind_at);
+      binds++;
+      continue;
+    }
     const dsss_hop_t* hop = &dsss_hop_table[k];
     if (hop->ch == FHSS_CH_NONE || !hop->code) continue;
     memcpy(values, cfg->values, sizeof(values));
-    if (cfg->sweep) {
-      uint32_t ms = (at - t0) / 1000;
+    if (cfg->sweep && run_ms >= bind_ms) {
+      uint32_t ms = run_ms - bind_ms;
       int w = ms / FHSS_TX_SWEEP_MS % 4;
       values[w] = _swept(values[w], ms % FHSS_TX_SWEEP_MS);
       if (w != swept) print("@fhsweep %d\r\n", swept = w);
     }
     uint16_t n = _tx_bits(bits, cfg->header, values);
-    bool stop = false;
-    while (micros_before(at - FHSS_TX_PREP_US))
-      if (cfg->stop && cfg->stop()) {
-        stop = true;
-        break;
-      }
-    if (stop) break;
+    if (!_tx_wait_until(cfg, at)) break;
     radio_tx_wait();
     if (micros_after(at)) late++;
     radio_set_frequency(_khz(hop->ch));
@@ -854,6 +891,6 @@ void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
     frames++;
   }
   radio_tx_wait();
-  print("@end fhtx frames=%lu late=%lu\r\n", frames, late);
+  print("@end fhtx frames=%lu late=%lu binds=%lu\r\n", frames, late, binds);
   radio_off();
 }

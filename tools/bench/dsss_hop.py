@@ -155,11 +155,13 @@ def cmd_rx(a):
     m = json.loads(Path(a.map).read_text())
     link = Link(a.port or find_port())
     load(link, m, not a.raw)
+    if a.gap:
+        link.cmd(f"fhgap {a.gap}")
     st = {"frames": 0, "d": [], "n": {}, "words": [], "found": 0}
 
     def on(line):
         if a.verbose or not line.startswith("@fh "):
-            print(line if a.verbose or not line.startswith("@fhraw ") else line[:160] + " ...")
+            print(line if a.verbose or not line.startswith(("@fhraw ", "@fhgraw ")) else line[:160] + " ...")
         if line.startswith("@fhcode "):
             p = line.split()
             m["hops"][int(p[1])] = [int(p[2]), code_name(p[-1])]
@@ -188,6 +190,8 @@ def cmd_tx(a):
     m = json.loads(Path(a.map).read_text())
     link = Link(a.port or find_port())
     load(link, m)
+    if a.bind:
+        link.cmd(f"fhbind {a.bind_secs} 1000 4000 {a.bind}")
     hdr = f" {int(str(a.b0) + m['header'], 2):#x} {int(a.sweep)}" if m.get("header") else ""
     run(link, f"fhtx {a.secs} {m['period_ns']}{hdr}", "@end fhtx", a.secs, print)
 
@@ -210,12 +214,15 @@ def main():
     r.add_argument("--save", help="map with the codes found (default MAPFILE.found.json)")
     r.add_argument("--raw", action="store_true",
                    help="codes of the hops without one from raw captures (sniffer 12), no search")
+    r.add_argument("--gap", help="fhgap arguments, e.g. '2 2000 85 1' (raws on the bind channel)")
     r.set_defaults(fn=cmd_rx)
     t = sub.add_parser("tx")
     t.add_argument("map")
     t.add_argument("secs", nargs="?", type=int, default=10)
     t.add_argument("--b0", type=int, choices=(0, 1), default=1)
     t.add_argument("--sweep", action="store_true")
+    t.add_argument("--bind", metavar="HEX", help="bind packet (11 bytes), sent in 1 s bursts every 4 s (sniffer 14)")
+    t.add_argument("--bind-secs", type=int, default=20, help="bursts during the first seconds (default 20)")
     t.set_defaults(fn=cmd_tx)
     a = ap.parse_args()
     a.fn(a)

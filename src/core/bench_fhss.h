@@ -128,6 +128,22 @@ typedef struct {
   uint16_t values[8];
   bool (*stop)();
 } dsss_hop_tx_cfg_t;
+// Bind bursts (dsss_hop_bind, set before the run), as a transmitter whose bind
+// button is pressed every every_ms for on_ms, during the run's first secs: the
+// bind packet in place of the hop frames, the hop clock going on (bench channel
+// FHSS_BIND_CH = 2402 MHz, FHSS_BIND_CODE = the channel-20 hop code): 40
+// alternating chips, then the packet's 11 bytes LSB first (88 symbols), its first
+// symbol FHSS_BIND_DELAY_US after a hop frame's. The sweep starts after secs.
+// Each burst's start as
+//   @fhbind <ms>
+#define FHSS_BIND_BYTES 11
+typedef struct {
+  uint16_t secs;  // 0: no bind
+  uint16_t on_ms, every_ms;
+  uint8_t packet[FHSS_BIND_BYTES];  // 07 06 01 12 <ID: 4> 89 <ID and 89 XORed> 12
+} dsss_hop_bind_t;
+extern dsss_hop_bind_t dsss_hop_bind;
+
 #define FHSS_TX_MIN 735
 #define FHSS_TX_MAX 1700
 #define FHSS_TX_SWEEP_MS 6000
