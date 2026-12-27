@@ -55,9 +55,12 @@
   captures "@fhgraw <us> <ch> rssi= sync= <hex>", "@fhgapend ...",
   "@fhgapon <hop> from=<hop>"; D: "@ok" answers to preset, ch, sync, rxraw,
   "@raw ..." captures (-80 dBm or above kept), "@ok stop ..." per sync pair.
-  Sanwa bind to the stick step (page 25, sniffer 14): per part (A, B1-B3, C1-C3)
-  "@map <json with part>", fhtab / fhhop / fhbind answers, "@ok fhtx ...",
-  "@fhbind <ms>" per bind burst, "@fhsweep <word>", "@end fhtx ... binds=<n>".
+  Sanwa bind to the stick step (page 26, sniffer 14): per phase "@map <json with
+  part, kind (bind, try, wrong, check), try, mult, shift>", fhtab / fhhop / fhbind
+  answers, "@ok fhtx ...", "@fhbind <ms>" per bind burst, "@fhsweep <word>",
+  "@end fhtx ... binds=<n>"; the buttons: "@light <ms>" (the receiver's light is
+  solid), "@moves <ms> <into the phase>" (the servos move). Page 25's (fixed
+  parts, multiplier 13 only): git.
   Page 23's step 7 (band sweeps, then raws on the channels found): git. The steps dropped in page 23 (link
   on one channel, learn missing hops, bind while following, own ID, bind
   signal, bind with the receiver in bind mode): page 22 in git.
@@ -120,6 +123,7 @@ progress { width: 100%; height: 10px; margin-top: 10px; }
 .step h3 { font-size: 1rem; margin: 0; }
 .step .what { color: var(--muted); font-size: .95em; margin: 2px 0 6px; }
 .step .prompt { font-size: 1.35rem; font-weight: 600; margin: 8px 0 2px; }
+.step .answers button { font-size: 1.2rem; padding: 14px 22px; }
 .step .live { font-variant-numeric: tabular-nums; font-size: .9em; margin-top: 6px; }
 .badge { font-size: .8em; padding: 1px 8px; border-radius: 10px; border: 1px solid currentColor; margin-left: 6px; }
 .done { color: var(--ok); }
@@ -223,7 +227,7 @@ the next set of recordings, clear them so the next file holds only the new ones.
 "use strict";
 
 const FIRMWARE = "fasst-sniffer-zbdongle-p.bin";
-const PAGE_VERSION = "25";
+const PAGE_VERSION = "26";
 const CP2102N = { usbVendorId: 0x10c4, usbProductId: 0xea60 };
 const XDS110 = { usbVendorId: 0x0451, usbProductId: 0xbef3 };  // CC2652 LaunchPad (bench tests)
 const BENCH_BAUD = 921600;
@@ -430,10 +434,11 @@ const sanwaClose = (step) => {
   ];
 };
 // FHSS-1 from the ID alone (doc/sanwa/README.md): the ID's 4 bytes (sent LSB
-// first: b0 + header, 32 bits) give c = (B0 ^ B1 ^ B2 ^ B3) & 63; hop order x'
-// = 13 x + c mod 64, x >= 51 skipped, channel 14 + x; code SANWA_CODE_TABLE[x +
-// shift] (shift 0 for the RDS 8000 and Aero #2, both c 23, 2 for Aero #1, c 49;
-// table known for x 0..52, so shift 0..2)
+// first: b0 + header, 32 bits), X = B0 ^ B1 ^ B2 ^ B3, c = X & 63; hop order x'
+// = mult x + c mod 64, x >= 51 skipped, channel 14 + x; code SANWA_CODE_TABLE[x +
+// shift]. mult 13 (Dave's three) or 21 (two FCC reports): from bit 4 of X, or bit
+// 6; shift 0 (RDS 8000 and Aero #2, c 23) or 2 (Aero #1, c 49). The table is known
+// for 0..52: other shifts leave 1 hop or more without a code (not sent)
 const SANWA_CODE_TABLE = ["939c4e141a39cfe6", "c30e01160e3206ba", "4c979dbfb83db5be",
   "7d2d4954d08040c1", "d0d28ebc822fe3b4", "c92c069386b99ed7", "83f7a82d7a4464d3",
   "0c5d24309fca6dbd", "b6f2e61b805a36b4", "5f303b569645f4a1", "9e08d1ae595ee8f0",
@@ -454,54 +459,82 @@ const sanwaC = (bits32) => {
     for (let p = 0; p < 8; p++) x ^= Number(bits32[8 * k + p]) << p;
   return x & 63;
 };
-const sanwaGenMap = (name, b0, header, shift, period_ns) => {
+const sanwaGenMap = (name, b0, header, mult, shift, period_ns) => {
   const c = sanwaC(b0 + header), hops = [];
   for (let x = 0, n = 0; n < 51; n++) {
-    hops.push([14 + x, SANWA_CODE_TABLE[x + shift]]);
-    do x = (13 * x + c) % 64; while (x >= 51);
+    hops.push([14 + x, SANWA_CODE_TABLE[x + shift] || null]);
+    do x = (mult * x + c) % 64; while (x >= 51);
   }
-  return { name, period_ns, b0, header, shift, hops };
+  return { name, period_ns, b0, header, mult, shift, hops };
 };
 // Bind the receiver to the stick (step 8; sniffer 14: fhbind + fhtx, src/core/
 // bench_fhss.h): the bind packet (07 06 01 12, ID, 89, the XOR of the ID and
 // 89, 12; only the ID and its XOR differ between the three transmitters
 // recorded) in 1 s bursts as button presses for SANWA_OWN_BIND_S, the normal
-// frames in between and after, then the servos swept. The code shift is not in
-// the packet, so the receiver gets it from the ID. Parts: A Aero #2's own
-// packet and hops (does a receiver bind to the stick at all?), B a made-up ID
-// with the same c (23: shift 0, unless the shift follows from more than c), C
-// one with another order (c 41, where the rules known for the shift disagree:
-// (c >> 4) - 1 = 1, 2 (c >> 5) = 2). B and C: one bind, then the frames with
-// each shift, the expected one first
+// frames in between and after, then the servos swept. Page 25 (Dave, 2026-12-27):
+// a receiver binds to the stick, as Aero #2 and with an ID of its own (c 23);
+// c 41 with mult 13 and shifts 0-2 did not work. mult and shift are not in the
+// packet: the receiver gets them from the ID. So one bind per ID, then the frames
+// with each mult / shift, the likeliest first, until the tester presses "The servos
+// are moving"; then wrong frames, and the same once more as a check (also of the
+// one before: the press may come late). A: Aero #2 (control, and how fast a receiver
+// finds the stick again), B: X = e9 (page 25's part C), C: X = 17 (bit 4 set, bit 6
+// clear: 13 if bit 4 picks mult, 21 if bit 6), D: X = 49 (c 9)
 const SANWA_BIND_HEAD = [0x07, 0x06, 0x01, 0x12], SANWA_BIND_TYPE = 0x89, SANWA_BIND_END = 0x12;
 const SANWA_OWN_PERIOD_NS = 23645085;
 const SANWA_OWN_PARTS = [
-  { part: "A", id: [0x2f, 0x9b, 0x50, 0x33], shifts: [0], who: "sending as the Aero Sport 5 #2" },
-  { part: "B", id: [0x2f, 0xa7, 0x6c, 0x33], shifts: [0, 1, 2], who: "with its own ID" },
-  { part: "C", id: [0x2f, 0xa5, 0x50, 0x33], shifts: [1, 2, 0], who: "with another own ID" },
+  { part: "A", id: [0x2f, 0x9b, 0x50, 0x33], who: "sending as the Aero Sport 5 #2",
+    tries: [[13, 0]] },
+  { part: "B", id: [0x2f, 0xa5, 0x50, 0x33], who: "with its own ID, number 1",
+    tries: [[21, 2], [13, 3], [21, 1], [21, 3], [21, 0], [13, -1], [21, -1], [13, 1], [13, 2], [13, 0]] },
+  { part: "C", id: [0x2f, 0x5b, 0x50, 0x33], who: "with its own ID, number 2",
+    tries: [[13, 0], [21, 0], [21, 2], [21, 1], [21, 3], [13, 1], [13, 2], [13, 3], [21, -1], [13, -1]] },
+  { part: "D", id: [0x2f, 0x05, 0x50, 0x33], who: "with its own ID, number 3",
+    tries: [[21, 0], [13, 0], [21, 1], [21, -1], [13, -1], [13, 1], [21, 2], [13, 2], [21, 3], [13, 3]] },
 ];
-const SANWA_OWN_BIND_S = 40, SANWA_OWN_WATCH_S = 26;
+const SANWA_OWN_BIND_S = 40, SANWA_OWN_WATCH_S = 12, SANWA_OWN_WRONG_S = 6;
 const sanwaBindPacket = (id) => [...SANWA_BIND_HEAD, ...id, SANWA_BIND_TYPE,
   id.reduce((x, b) => x ^ b, SANWA_BIND_TYPE), SANWA_BIND_END].map((b) => b.toString(16).padStart(2, "0")).join("");
 const sanwaIdBits = (id) => id.map((b) => [...b.toString(2).padStart(8, "0")].reverse().join("")).join("");
-const sanwaOwn = () => SANWA_OWN_PARTS.flatMap(({ part, id, shifts, who }) => shifts.map((shift, k) => {
-  const bits = sanwaIdBits(id), name = shifts.length > 1 ? `${part}${k + 1}` : part;
-  const m = sanwaGenMap(`${part}: ${who}, shift ${shift}`, Number(bits[0]), bits.slice(1), shift, SANWA_OWN_PERIOD_NS);
+const SANWA_LIGHT = { text: "The receiver's light is solid", log: "@light", from: 3 };
+const SANWA_MOVES = { text: "The servos are moving", log: "@moves", end: true };
+// One phase; after(pressed) gives the next ones (record() asks when it ends)
+const sanwaOwnPhase = (p, kind, k, [mult, shift], secs, prompts, buttons, after) => {
+  const bits = sanwaIdBits(p.id), name = `${p.part}${k + 1}`;
+  const m = sanwaGenMap(`${name} (${kind}): ${p.who}, multiplier ${mult}, shift ${shift}`, Number(bits[0]), bits.slice(1), mult, shift, SANWA_OWN_PERIOD_NS);
   const { table } = sanwaTable(m);
-  if (!k) table.push(`fhbind ${SANWA_OWN_BIND_S} 1000 4000 ${sanwaBindPacket(id)}`);
-  const secs = (k ? 0 : SANWA_OWN_BIND_S) + SANWA_OWN_WATCH_S;
-  const watch = [SANWA_OWN_WATCH_S, `Part ${name}: watch the servos. Do they move slowly end to end, one after the other? Write in the note: part ${name}, yes or no` +
-    (k ? " (leave the receiver on)" : "")];
+  if (kind === "bind") table.push(`fhbind ${SANWA_OWN_BIND_S} 1000 4000 ${sanwaBindPacket(p.id)}`);
   return {
-    log: "@map " + JSON.stringify({ ...m, part: name }),
+    log: "@map " + JSON.stringify({ ...m, part: p.part, kind, try: k + 1 }),
     cmds: ["stop", ...table, `fhtx ${secs} ${m.period_ns} 0x${parseInt(bits, 2).toString(16)} 1`],
-    until: "@end fhtx", secs: secs + 5, blocking: true, setup: [],
-    prompts: k ? [watch] : [
-      [20, `Part ${part}, the stick ${who}: ${SANWA_BIND_HOW}. The stick presses its "bind button" by itself every 4 seconds: watch the receiver's light`],
-      [SANWA_OWN_BIND_S - 20, `Part ${part}: is the receiver's light solid (bound)? Then leave it on. If not, do the same once more now`],
-      watch],
+    until: "@end fhtx", secs: secs + 5, blocking: true, setup: [], prompts, buttons, after,
   };
-}));
+};
+// Wrong on purpose: the other multiplier and another shift. With the same shift the
+// orders still share some hops with the same codes, and the servos would twitch
+const sanwaWrong = ([mult, shift]) => [mult === 13 ? 21 : 13, shift > 0 ? 0 : 2];
+const sanwaOwnTry = (i, k) => {
+  const p = SANWA_OWN_PARTS[i], n = p.tries.length;
+  const next = () => (i + 1 < SANWA_OWN_PARTS.length ? [sanwaOwnTry(i + 1, 0)] : []);
+  const on = () => (k + 1 < n ? [sanwaOwnTry(i, k + 1)] : next());
+  const check = (j, last) => [
+    sanwaOwnPhase(p, "wrong", j, sanwaWrong(p.tries[j]), SANWA_OWN_WRONG_S,
+      [[SANWA_OWN_WRONG_S, `Part ${p.part}, a check: the stick now sends something wrong on purpose. The servos should stop`]], []),
+    sanwaOwnPhase(p, "check", j, p.tries[j], SANWA_OWN_WATCH_S,
+      [[SANWA_OWN_WATCH_S, `Part ${p.part}, a check: press the button again as soon as the servos move again`]], [SANWA_MOVES],
+      (pressed) => (pressed ? next() : !last && j > 0 ? check(j - 1, true) : on())),
+  ];
+  const watch = `Part ${p.part}${n > 1 ? `, try ${k + 1} of ${n}` : ""}: do the servos move slowly, one after the other? Then press the button. If nothing moves, just wait`;
+  const after = (pressed) => (pressed ? check(k, false) : on());
+  return k ? sanwaOwnPhase(p, "try", k, p.tries[k], SANWA_OWN_WATCH_S, [[SANWA_OWN_WATCH_S, watch]], [SANWA_MOVES], after)
+    : sanwaOwnPhase(p, "bind", 0, p.tries[0], SANWA_OWN_BIND_S + SANWA_OWN_WATCH_S, [
+      [20, `Part ${p.part}, the stick ${p.who}: ${SANWA_BIND_HOW}. The stick presses its "bind button" by itself every 4 seconds: watch the receiver's light. Solid: press the button`],
+      [SANWA_OWN_BIND_S - 20, `Part ${p.part}: is the receiver's light solid? Press the button, and leave the receiver on. If not, bind once more now`],
+      [SANWA_OWN_WATCH_S, watch]], [SANWA_LIGHT, { ...SANWA_MOVES, from: SANWA_OWN_BIND_S }], after);
+};
+const sanwaOwn = () => [sanwaOwnTry(0, 0)];
+// At most: every try, and two checks per part
+const SANWA_OWN_S = SANWA_OWN_PARTS.reduce((t, p) => t + SANWA_OWN_BIND_S + (p.tries.length + 2) * (SANWA_OWN_WATCH_S + 1) + 2 * (SANWA_OWN_WRONG_S + 1), 10);
 // Raw captures with the sync pairs in turn for secs, after the given commands.
 // setup: the commands that set the stick up for a phase again after a restart
 const sanwaRaw = (first, secs, setup) => Array.from({ length: Math.max(1, Math.round(secs / SANWA_HOP_S)) },
@@ -686,8 +719,8 @@ const SYSTEMS = {
         what: "Only with a receiver you can bind (servos not needed). Choose the transmitter's hop map below. About 7 minutes, four parts; follow the instructions that appear here. The stick records on the channel the last test found (2402 MHz) to tell what the transmitter sends from what the receiver sends. A and B: four binds each, as the receiver's manual says (its button only for the first 2 seconds), holding the transmitter's bind button about one second; in A the stick lies next to the receiver, in B next to the transmitter. C: three presses of the transmitter's bind button with the receiver off. D: the receiver alone in bind mode, transmitter off. Keep phones and other Bluetooth devices away from the stick: they use 2402 MHz too. At the end, bind the receiver to your transmitter again as usual. Write in the note whether each bind worked." },
       { title: "Bind the receiver to the stick (FHSS-1)", packet: "@fhsweep ", own: true,
         packetsWhat: "stick moves sent", phasePrompts: true, endWithPhases: true,
-        secs: 10 + SANWA_OWN_PARTS.reduce((t, p) => t + SANWA_OWN_BIND_S + p.shifts.length * (SANWA_OWN_WATCH_S + 5), 0),
-        what: "Only with a receiver you can bind, about 1 m from the stick, servos plugged in but no motor or speed controller (the throttle channel moves too). TRANSMITTERS OFF the whole time. About 6 minutes, three parts. In each part the stick sends the bind signal itself and you bind the receiver to it, then the stick moves the servos one after the other. Part A: the stick sends as the Aero Sport 5 #2, to see whether a receiver binds to the stick at all. Parts B and C: as transmitters that don't exist, with IDs of their own: that is what a module needs, so that it never gets in the way of a real transmitter. Write in the note for each part whether the receiver's light showed a bind and whether the servos moved. Afterwards, bind the receiver to your transmitter again." },
+        secs: SANWA_OWN_S, startText: "Start",
+        what: `Only with a receiver you can bind, about 1 m from the stick, servos plugged in but no motor or speed controller (the throttle channel moves too). TRANSMITTERS OFF the whole time. Four parts, usually 5 to 7 minutes in all, ${Math.ceil(SANWA_OWN_S / 60)} at most. In each part you bind the receiver to the stick once, as before. Then the stick tries several ways of hopping, 12 seconds each. As soon as the servos move slowly one after the other, press the button "The servos are moving": the stick does a short check and goes on to the next part by itself. If nothing moves, just wait, that is a result too. Part A: the stick sends as the Aero Sport 5 #2, which worked last time. Parts B, C and D: as transmitters that don't exist, to find out how the hopping follows from a transmitter's ID, so that every module can have an ID of its own. Afterwards, bind the receiver to your transmitter again.` },
 
 
     ],
@@ -1271,7 +1304,7 @@ function stepUi(step, index) {
   li.className = "step";
   li.innerHTML = `<h3></h3><div class="what"></div>
     <input class="note" placeholder="Note (optional): what you did, positions...">
-    <div class="row"><button class="go">Record ${step.secs} s</button></div>
+    <div class="row"><button class="go">${step.startText || `Record ${step.secs} s`}</button></div>
     <div class="live"></div>`;
   if (step.mapSel) {
     const row = document.createElement("div");
@@ -1392,9 +1425,42 @@ async function record(step, index, li) {
     return el;
   })();
   promptEl.textContent = "";
+  // A phase's answer buttons { text, log, from (seconds into it), end }: a press is
+  // logged "<log> <ms since the start> <ms into the phase>"; end: it ends the phase
+  // too (a newline ends the stick's command) and goes to the phase's after()
+  li.querySelectorAll(".answers").forEach((e) => e.remove());
+  const answersEl = document.createElement("div");
+  answersEl.className = "row answers";
+  li.querySelector(".live").before(answersEl);
+  let pressed = false, buttonTimers = [];
+  const showButtons = (list) => {
+    buttonTimers.forEach(clearTimeout);
+    buttonTimers = [];
+    answersEl.replaceChildren();
+    pressed = false;
+    const start = performance.now();
+    for (const b of list) {
+      const el = document.createElement("button");
+      el.textContent = b.text;
+      el.disabled = !!b.from;
+      if (b.from) buttonTimers.push(setTimeout(() => (el.disabled = false), b.from * 1000));
+      el.onclick = () => {
+        if (stopped || el.disabled) return;
+        el.disabled = true;
+        const now = performance.now();
+        rec.lines.push(`${b.log} ${Math.round(now - t0)} ${Math.round(now - start)}`);
+        if (!b.end) return;
+        pressed = true;
+        clearTimeout(promptTimer);
+        link.writeText("\n").catch(() => {});
+      };
+      answersEl.appendChild(el);
+    }
+  };
   const show = () => {
     const secs = Math.round((performance.now() - t0) / 1000);
-    let text = step.packetsWhat ? `${secs} / ${step.secs} s · ${rec.packets} ${step.packetsWhat}`
+    let text = step.startText ? `${secs} s (${step.secs} s at most) · ${rec.packets} ${step.packetsWhat}`
+      : step.packetsWhat ? `${secs} / ${step.secs} s · ${rec.packets} ${step.packetsWhat}`
       : `${secs} / ${step.secs} s · ${rec.packets} packets · ${recent.length}/s`;
     if (rec.good) text += ` · ${rec.good} ${sys.good || "decoded (10 channels)"}`;
     live.textContent = text;
@@ -1464,6 +1530,7 @@ async function record(step, index, li) {
       clearTimeout(promptTimer);
       if (dropped) rec.lines.push(`@dropped ${dropped} ${sys.keepWhat ? sys.keepWhat(step) : ""}`.trim());
       if (step.prompts || step.phasePrompts) promptEl.textContent = "";
+      showButtons([]);
       if (oneCh) {
         if (tracing) {  // a blocking command: a newline ends it
           await link.writeText("\n");
@@ -1507,7 +1574,7 @@ async function record(step, index, li) {
     const next = (i) => {
       if (stopped || i >= list.length) return;
       const [secs, text] = list[i];
-      promptEl.textContent = `${i + 1}/${list.length}: ${text}`;
+      promptEl.textContent = (list.length > 1 ? `${i + 1}/${list.length}: ` : "") + text;
       rec.lines.push(`@mark ${Math.round(performance.now() - t0)} ${text}`);
       promptTimer = setTimeout(() => next(i + 1), secs * 1000);
     };
@@ -1549,6 +1616,7 @@ async function record(step, index, li) {
       }
       if (!restarted || stopped) break;
     }
+    if (!stopped) showButtons(ph.buttons || []);
     const timeUp = sleep(ph.secs * 1000);
     return { end: done ? Promise.race([done, timeUp]) : timeUp };
   };
@@ -1565,8 +1633,13 @@ async function record(step, index, li) {
           if (stopped) return;
           // A restart during phase i lost its captures (half the codes sync
           // with one pair only): phase i once more, else the next one
+          const answer = pressed;
+          showButtons([]);
           if (restarts > r0 && rerun !== i) rerun = i;
-          else if (++i >= phases.length) break;
+          else {
+            if (phases[i].after) phases.push(...phases[i].after(answer));
+            if (++i >= phases.length) break;
+          }
           r0 = restarts;
           try {
             ({ end } = await startPhase(phases[i]));
@@ -1580,7 +1653,10 @@ async function record(step, index, li) {
         // The sweep ends with its last channel (secs is only an upper bound)
         if (step.endWithPhases) {
           await end;
-          if (!stopped && running) running.stop();
+          if (!stopped && running) {
+            await running.stop();
+            if (step.startText) live.textContent += " · all parts done";
+          }
         }
       })().catch((e) => rec.lines.push("@err " + e.message));
     } else if (oneCh) {
@@ -1594,7 +1670,8 @@ async function record(step, index, li) {
     bench.onRestart = null;
     bench.onSerialError = null;
     running = null;
-    go.textContent = `Record ${step.secs} s`;
+    go.textContent = step.startText || `Record ${step.secs} s`;
+    showButtons([]);
     live.textContent = "Failed: " + e.message;
     live.className = "live status bad";
     return;
