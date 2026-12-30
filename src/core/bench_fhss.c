@@ -48,6 +48,7 @@ dsss_hop_t dsss_hop_table[FHSS_HOPS];
 uint8_t dsss_hop_count;
 dsss_hop_gap_t dsss_hop_gap;
 dsss_hop_bind_t dsss_hop_bind;
+dsss_hop_probe_t dsss_hop_probe;
 uint64_t dsss_hop_cand[FHSS_CANDS];
 uint8_t dsss_hop_cand_count;
 // Code search: tries so far on each hop whose code is not known, and its
@@ -830,7 +831,7 @@ static bool _tx_wait_until(const dsss_hop_tx_cfg_t* cfg, uint32_t at)
 
 void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
 {
-  static uint8_t buf[4 + 8 * FHSS_TX_FRAME_BITS];
+  static uint8_t buf[4 + 8 * FHSS_TX_FRAME_BITS];  // the padded frame: 160 bits + 2 * pad chips
   uint8_t hops = dsss_hop_count;
   radio_phy_t phy = _phy(cfg->tx_power);
   if (!hops || radio_init(&phy) != RADIO_OK) {
@@ -847,6 +848,9 @@ void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
   uint8_t bits[(FHSS_TX_FRAME_BITS + 7) / 8];
   uint16_t values[8];
   int swept = -1;
+  const dsss_hop_probe_t* probe = &dsss_hop_probe;
+  uint32_t probes = 0, n_probes = (uint32_t)probe->n * probe->reps;
+  uint8_t silent = 0;
   for (uint8_t k = 0;; k = (k + 1) % hops, _advance(&at, &frac, cfg->period_ns)) {
     if ((cfg->secs && micros_after(t_stop)) || (cfg->stop && cfg->stop())) break;
     uint32_t run_ms = (at - t0) / 1000;
@@ -867,8 +871,27 @@ void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
       continue;
     }
     const dsss_hop_t* hop = &dsss_hop_table[k];
-    if (hop->ch == FHSS_CH_NONE || !hop->code) continue;
+    uint64_t code = hop->code;
+    uint8_t pad = 0;
+    bool probing = n_probes && k == probe->hop && run_ms >= bind_ms + probe->lead_ms;
+    if (probing) {
+      if (probes >= n_probes) break;
+      code = dsss_hop_cand[probes / probe->reps];
+      pad = probe->pad / 8;
+      silent = 0;
+    } else if (silent) {
+      silent--;
+      continue;
+    }
+    if (hop->ch == FHSS_CH_NONE || !code) continue;
     memcpy(values, cfg->values, sizeof(values));
+    if (n_probes && run_ms >= bind_ms) {
+      uint32_t ms = run_ms - bind_ms, step = 0;
+      if (probing) step = FHSS_PROBE_STEP;
+      else if (ms < probe->lead_ms)
+        step = 2 * FHSS_PROBE_STEP * (ms < probe->lead_ms / 2u ? ms : probe->lead_ms - ms) / probe->lead_ms;
+      for (int w = 0; w < 4; w++) values[w] = values[w] + step < 2048 ? values[w] + step : 2047;
+    }
     if (cfg->sweep && run_ms >= bind_ms) {
       uint32_t ms = run_ms - bind_ms;
       int w = ms / FHSS_TX_SWEEP_MS % 4;
@@ -876,19 +899,32 @@ void dsss_hop_tx_run(const dsss_hop_tx_cfg_t* cfg, dsss_hop_print_t print)
       if (w != swept) print("@fhsweep %d\r\n", swept = w);
     }
     uint16_t n = _tx_bits(bits, cfg->header, values);
-    if (!_tx_wait_until(cfg, at)) break;
+    uint32_t tx_at = at - 8 * pad;
+    if (!_tx_wait_until(cfg, tx_at)) break;
     radio_tx_wait();
-    if (micros_after(at)) late++;
+    if (micros_after(tx_at)) late++;
     radio_set_frequency(_khz(hop->ch));
-    // The header's first bit: its first 32 chips are the sync word, the
-    // second half the packet's first 4 bytes
-    uint64_t c0 = cfg->header >> 31 ? hop->code : ~hop->code;
-    _put_chips(buf, (uint32_t)c0, 4);
-    for (uint16_t i = 0; i < n; i++)
-      _put_chips(buf + 4 + 8 * i, bits[i / 8] & (0x80 >> (i % 8)) ? hop->code : ~hop->code, 8);
-    radio_set_sync_word((uint32_t)(c0 >> 32), 0);
-    radio_tx_start_at(buf, 4 + 8 * n, at);
+    // The chips: pad, the header's first bit, the others, pad. The first 32
+    // are the sync word, the rest the packet
+    uint64_t c = cfg->header >> 31 ? code : ~code;
+    uint8_t* p = buf;
+    _put_chips(p, c, pad);
+    p += pad;
+    _put_chips(p, c, 8);
+    p += 8;
+    for (uint16_t i = 0; i < n; i++, p += 8) {
+      c = bits[i / 8] & (0x80 >> (i % 8)) ? code : ~code;
+      _put_chips(p, c, 8);
+    }
+    if (pad) _put_chips(p, c >> (64 - 8 * pad), pad);
+    p += pad;
+    radio_set_sync_word((uint32_t)buf[0] << 24 | (uint32_t)buf[1] << 16 | (uint32_t)buf[2] << 8 | buf[3], 0);
+    radio_tx_start_at(buf + 4, p - buf - 4, tx_at);
     frames++;
+    if (probing) {
+      print("@fhprobe %lu %lu\r\n", probes++ / probe->reps, run_ms);
+      silent = probe->silent;
+    }
   }
   radio_tx_wait();
   print("@end fhtx frames=%lu late=%lu binds=%lu\r\n", frames, late, binds);

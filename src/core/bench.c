@@ -149,6 +149,9 @@
 //   fhbind <secs> <on_ms> <every_ms> <packet: 11 bytes hex>  bind bursts in the
 //                                first secs of the next fhtx runs (0: none; fhtab
 //                                clears it)
+//   fhprobe <n> <hop> <reps> <lead_ms> <silent> <pad>  the next fhtx runs send
+//                                fhcand's codes 0..n-1 on that hop (bench_fhss.h:
+//                                does a receiver take them?), 0: off (fhtab too)
 //   rssiscan [first] [last] [ms] [dbm]  RSSI survey on the current PHY and channel
 //                                plan, channels first..last (default 0..83), ms
 //                                each (default 200): @rssi <ch> <MHz>
@@ -735,8 +738,9 @@ static void _print_chip()
 // real FHSS-1 frames (32-bit header, values, sweep), 12 = fhrx raw: codes
 // of the hops without one from raw captures (@fhraw), 13 = fhgap: RSSI
 // sweeps / raw captures while fhrx's transmitter leaves its hops (Sanwa bind),
-// 14 = fhbind: fhtx sends the bind packet (Sanwa FHSS-1)
-#define BENCH_SNIFFER_VERSION 14
+// 14 = fhbind: fhtx sends the bind packet (Sanwa FHSS-1), 15 = fhprobe: fhtx
+// tries other codes on one hop
+#define BENCH_SNIFFER_VERSION 15
 
 static void _cmd_info()
 {
@@ -2609,6 +2613,7 @@ static void _cmd_fhtab(char* args)
   dsss_hop_count = n;
   dsss_hop_cand_count = 0;
   dsss_hop_bind.secs = 0;
+  dsss_hop_probe.n = 0;
   _printf("@ok fhtab hops=%u\r\n", dsss_hop_count);
 }
 
@@ -2716,6 +2721,25 @@ static void _cmd_fhbind(char* args)
   _printf("@ok fhbind secs=%u on_ms=%u every_ms=%u packet=", b.secs, b.on_ms, b.every_ms);
   _print_hex(b.packet, sizeof(b.packet));
   _print("\r\n");
+}
+
+// Probe of the next fhtx runs (bench_fhss.h)
+static void _cmd_fhprobe(char* args)
+{
+  uint32_t v[6] = {0};
+  bool ok = _number(&args, &v[0]) && v[0] <= dsss_hop_cand_count;
+  if (ok && v[0]) {
+    for (int i = 1; i < 6; i++) ok = ok && _number(&args, &v[i]);
+    ok = ok && v[1] < dsss_hop_count && v[2] && v[2] <= 255 && v[3] <= 60000 && v[4] < dsss_hop_count &&
+         v[5] <= FHSS_PROBE_PAD && v[5] % 8 == 0;
+  }
+  if (!ok) {
+    _printf("@err usage: fhprobe 0 | fhprobe <codes, fhcand's %u at most> <hop> <cycles each> <lead_ms>"
+            " <silent hops after it> <pad chips 0|8|16|24>\r\n", dsss_hop_cand_count);
+    return;
+  }
+  dsss_hop_probe = (dsss_hop_probe_t){.n = v[0], .hop = v[1], .reps = v[2], .lead_ms = v[3], .silent = v[4], .pad = v[5]};
+  _printf("@ok fhprobe n=%lu hop=%lu reps=%lu lead_ms=%lu silent=%lu pad=%lu\r\n", v[0], v[1], v[2], v[3], v[4], v[5]);
 }
 
 // FHSS-1 transmitter on the hop table (bench_fhss.c), blocking
@@ -3328,6 +3352,7 @@ static void _process_line(char* line)
   else if (!strcmp(cmd, "fhrx")) _cmd_fhrx(args);
   else if (!strcmp(cmd, "fhtx")) _cmd_fhtx(args);
   else if (!strcmp(cmd, "fhbind")) _cmd_fhbind(args);
+  else if (!strcmp(cmd, "fhprobe")) _cmd_fhprobe(args);
   else if (!strcmp(cmd, "edscan")) _cmd_edscan(args);
   else if (!strcmp(cmd, "rssiscan")) _cmd_rssiscan(args);
   else if (!strcmp(cmd, "rssitrace")) _cmd_rssitrace(args);

@@ -144,6 +144,28 @@ typedef struct {
 } dsss_hop_bind_t;
 extern dsss_hop_bind_t dsss_hop_bind;
 
+// Probe (dsss_hop_probe, set before the run): is a hop's code right? One hop
+// of the cycle sends the candidates dsss_hop_cand[0..n - 1] in turn, reps
+// cycles each, in place of its own code, with words 0..3 FHSS_PROBE_STEP off
+// their values, and the next `silent` hops aren't sent: a receiver that takes
+// the frame holds those positions until the hop after them (servos kick once a
+// cycle), one that doesn't sees nothing but missed frames. pad: chips of the
+// candidate sent before the first and after the last bit too (as the bits next
+// to it would go on), for a receiver whose code is the candidate read up to pad
+// chips earlier or later. First, for lead_ms (after the bind), all hops as
+// usual, words 0..3 going slowly to that offset and back (the link is there).
+// Each probe as
+//   @fhprobe <candidate> <ms>
+// The run ends a cycle after the last one.
+typedef struct {
+  uint8_t n;  // 0: no probe
+  uint8_t hop, reps, silent, pad;  // pad: 0, 8, 16, 24
+  uint16_t lead_ms;
+} dsss_hop_probe_t;
+extern dsss_hop_probe_t dsss_hop_probe;
+#define FHSS_PROBE_STEP 450
+#define FHSS_PROBE_PAD 24
+
 #define FHSS_TX_MIN 735
 #define FHSS_TX_MAX 1700
 #define FHSS_TX_SWEEP_MS 6000
