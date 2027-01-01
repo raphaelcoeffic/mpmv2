@@ -19,7 +19,7 @@
 // The FIFOs of TI's PHYs: RX 268 bytes for an entry (payload and 12 bytes
 // of status), TX 536. Longer packets: streamed
 #define RF_FIFO_PAYLOAD 255
-#define RF_MAX_PAYLOAD 1100
+#define RF_MAX_PAYLOAD 1300
 
 // Operation results: the PBE's end cause, or one of these
 #define RF_OK 0

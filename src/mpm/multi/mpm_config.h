@@ -114,4 +114,9 @@
 #define DSM_THROTTLE_KILL_CH 14
 // DSM RX, its clone subtype: the TX ID for DSM's clone option
 #define DSM_RX_CYRF6936_INO
+#ifndef MPM_SKETCH
+// Sanwa / Airtronics FHSS-1 (needs DSM's code table). Not in the MULTI-Module
+// repo's build until its .ino is there
+#define SANWA_CYRF6936_INO
+#endif
 #endif

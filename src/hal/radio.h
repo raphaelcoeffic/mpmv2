@@ -9,7 +9,7 @@
 // preamble + sync word + fixed length payload, no HW CRC and no whitening.
 // Protocol framing (address bytes, CRC, scrambling) is left to the caller.
 
-// Longest packet, RADIO_MAX_PKT_LEN: the platform's (platform.h), 1100
+// Longest packet, RADIO_MAX_PKT_LEN: the platform's (platform.h), 1300
 // bytes (CYRF6936 SDR emulation: 1 KB for 16 bytes), 255 on the CC2650
 
 typedef struct {

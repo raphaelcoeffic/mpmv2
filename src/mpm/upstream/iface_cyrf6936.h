@@ -104,6 +104,7 @@ void CYRF_FindBestChannels(u8 *channels, u8 len, u8 minspace, u8 minchan, u8 max
 #include "mpm_compat.h"
 
 void CYRF_WriteRegister(uint8_t address, uint8_t data);
+void CYRF_WriteRegisterMulti(uint8_t address, const uint8_t data[], uint8_t length);
 uint8_t CYRF_ReadRegister(uint8_t address);
 uint8_t CYRF_Reset();
 void CYRF_Idle();  // between protocol callbacks

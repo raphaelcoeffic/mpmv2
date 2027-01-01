@@ -95,6 +95,9 @@ const mpm_protocol_t mpm_protocols[] = {
   {PROTO_FRSKYA, "FrSkyA", STR_SUBTYPE_FRSKYA, 4, MPM_OPTION_RFTUNE, true, false, FRSKYA_init,
    FRSKYA_callback, 0},
 #endif
+#ifdef SANWA_CYRF6936_INO
+  {PROTO_SANWA, "Sanwa", 0, 0, MPM_OPTION_NONE, false, true, SANWA_init, SANWA_callback, 0},
+#endif
   {PROTO_TEST, "Test", "\x04" "1M  250k", 2, MPM_OPTION_RFCHAN, false, false, TEST_init, TEST_callback, 0},
 };
 // clang-format on

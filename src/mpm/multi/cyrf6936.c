@@ -11,9 +11,14 @@
 // module id (MSB first) and 2 zero bytes: the chip's is unique per module.
 //
 // Not emulated: GFSK and DDR data modes (GFSK1M protocols: their own
-// framings, not done yet), ACK, sleep and wake up, interrupts and GPIOs, the
-// preamble count and pattern (frame.c's), TX buffer streaming beyond the
-// packet length, RX buffer overflow. RX listens on the TX frequency.
+// framings, not done yet), ACK, sleep and wake up, interrupts and GPIOs, RX
+// buffer overflow, the preamble count and pattern (frame.c's) but for SDR TX
+// without SOP. RX listens on the TX frequency.
+//
+// SDR TX without SOP, length and CRC, with another preamble than DSM's bind
+// (4 times 3333: frame.c): the chips here, preamble as set (none too), and the
+// payload written after TX GO taken as it comes, as from the chip's 16 byte
+// buffer (Sanwa: 20 bytes, the last 4 added 3 ms after TX GO).
 //
 // Without a length field the RF core receives RX_MAX bytes, longer than the
 // chip, which ends at the EOP (SDR: 8.2 ms instead of 5.1 ms for the 10
@@ -72,6 +77,9 @@ static uint32_t _freq_khz;
 static uint16_t _power;  // from TX_CFG at each TX
 static radio_packet_t _pkt;
 static uint8_t _air[FRAME_AIR_MAX];
+static uint8_t _preamble[3];  // PREAMBLE: count, pattern (2 bytes)
+static uint8_t _sdr_pre;                   // SDR TX (_sdr_tx()): preamble bytes,
+static uint8_t _sdr_n, _sdr_len;           // payload bytes in _air, of the packet
 
 // Reset values (datasheet table 6), the codes as noted there (sent LSB first)
 static void _reset()
@@ -96,6 +104,9 @@ static void _reset()
   _reg[CYRF_32_AUTO_CAL_TIME] = 0x03;
   memcpy(_sop_code, sop, sizeof(sop));
   memcpy(_data_code, data, sizeof(data));
+  _preamble[0] = 4;
+  _preamble[1] = _preamble[2] = 0x33;
+  _sdr_n = _sdr_len = 0;
   _tx_len = _rx_count = _rx_pos = 0;
   _tx_irq = _rx_irq = 0;
   _rssi = 0;
@@ -272,6 +283,48 @@ static bool _release(const radio_phy_t* phy, const frame_t* f)
   return same;
 }
 
+// SDR TX with the chips made here (see the top)?
+static bool _sdr_tx()
+{
+  return (_reg[CYRF_03_TX_CFG] & 0x38) == 0x38 && !(_reg[CYRF_10_FRAMING_CFG] & 0xA0) &&
+         (_reg[CYRF_1F_TX_OVERRIDE] & 0x05) == 0x04 &&
+         (_preamble[0] != 4 || _preamble[1] != 0x33 || _preamble[2] != 0x33);
+}
+
+static uint8_t _reverse(uint8_t b)
+{
+  b = b >> 4 | b << 4;
+  b = (b & 0xCC) >> 2 | (b & 0x33) << 2;
+  return (b & 0xAA) >> 1 | (b & 0x55) << 1;
+}
+
+// Payload byte _sdr_n, sent LSB first: the data code for 1, inverted for 0
+// (its bytes LSB first too)
+static void _sdr_put(uint8_t v)
+{
+  uint8_t* p = _air + _sdr_pre + 64u * _sdr_n++;
+  for (uint8_t bit = 0; bit < 8; bit++, v >>= 1)
+    for (uint8_t i = 0; i < 8; i++) *p++ = _reverse(_data_code[i]) ^ (v & 1 ? 0 : 0xFF);
+}
+
+// TX GO: the preamble and the bytes written so far. The first 32 chips are the
+// RF core's sync word, the rest its packet (0: too long)
+static uint16_t _sdr_start(uint8_t len)
+{
+  uint16_t n = 2u * _preamble[0] + 64u * len;
+  if (!len || _preamble[0] > 32 || n > sizeof(_air)) return 0;
+  _sdr_pre = 0;
+  while (_sdr_pre < 2 * _preamble[0]) {
+    _air[_sdr_pre] = _reverse(_preamble[1 + (_sdr_pre & 1)]);
+    _sdr_pre++;
+  }
+  _sdr_n = 0;
+  _sdr_len = len;
+  for (uint8_t i = 0; i < _tx_len && i < len; i++) _sdr_put(_tx_buf[i]);
+  radio_set_sync_word((uint32_t)_air[0] << 24 | (uint32_t)_air[1] << 16 | (uint32_t)_air[2] << 8 | _air[3], 0);
+  return n - 4;
+}
+
 static void _tx()
 {
   uint32_t go_us = micros();
@@ -284,13 +337,16 @@ static void _tx()
   }
   uint8_t len = _reg[CYRF_01_TX_LENGTH];
   uint16_t n = 0;
-  if (len <= _tx_len && _prepare(true)) n = frame_tx_data(&_frame, _tx_buf, len, _air);
+  bool sdr = _sdr_tx() && _tx_len;
+  _sdr_n = _sdr_len = 0;
+  if ((sdr || len <= _tx_len) && _prepare(true))
+    n = sdr ? _sdr_start(len) : frame_tx_data(&_frame, _tx_buf, len, _air);
   _tx_len = 0;
   if (!n) {
     _tx_irq |= TXE;
     return;
   }
-  radio_tx_start(_air, n);
+  radio_tx_start(sdr ? _air + 4 : _air, n);
   _tx_end_us = go_us + (uint32_t)n * 8000000 / _phy.symbol_rate;
   _state = S_TX;
 }
@@ -430,7 +486,8 @@ void CYRF_WriteRegister(uint8_t address, uint8_t data)
       }
       return;
     case CYRF_20_TX_BUFFER:
-      if (_tx_len < BUF_SIZE) _tx_buf[_tx_len++] = data;
+      if (_state == S_TX && _sdr_n < _sdr_len) _sdr_put(data);  // the packet being sent goes on
+      else if (_tx_len < BUF_SIZE) _tx_buf[_tx_len++] = data;
       return;
     case CYRF_04_TX_IRQ_STATUS: case CYRF_07_RX_IRQ_STATUS: case CYRF_08_RX_STATUS:
     case CYRF_09_RX_COUNT: case CYRF_0A_RX_LENGTH: case CYRF_13_RSSI: case CYRF_21_RX_BUFFER:
@@ -440,7 +497,7 @@ void CYRF_WriteRegister(uint8_t address, uint8_t data)
   }
 }
 
-static void CYRF_WriteRegisterMulti(uint8_t address, const uint8_t data[], uint8_t length)
+void CYRF_WriteRegisterMulti(uint8_t address, const uint8_t data[], uint8_t length)
 {
   address &= 0x3F;
   if (address == CYRF_22_SOP_CODE || address == CYRF_23_DATA_CODE) {
@@ -513,7 +570,9 @@ uint8_t CYRF_ReadRegister(uint8_t address) { return _read(address & 0x3F, 0); }
 // Writes the SPI bus directly upstream: count, then the 2 pattern bytes
 void CYRF_WritePreamble(uint32_t preamble)
 {
-  (void)preamble;  // frame.c's preamble
+  _preamble[0] = preamble;
+  _preamble[1] = preamble >> 8;
+  _preamble[2] = preamble >> 16;
 }
 
 // mpm-v2: CYRF6936_SPI.ino from here, verbatim but CYRF_WritePreamble(),

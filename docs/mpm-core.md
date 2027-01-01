@@ -157,7 +157,7 @@ as the MPM builds its `.ino` files. The protocol files come with
 | `AFHDS2A_a7105.c` | AFHDS2A |
 | `AFHDS2A_Rx_a7105.c` | FS2A_RX |
 | `Bayang_Rx_nrf24l01.c` | BayanRX |
-| `dsm_all.c` | DSM (`DSM.c`, `DSM_cyrf6936.c`; macOS file names are case insensitive: not `dsm.c`), DSM_RX (`DSM_Rx_cyrf6936.c`) |
+| `dsm_all.c` | DSM (`DSM.c`, `DSM_cyrf6936.c`; macOS file names are case insensitive: not `dsm.c`), DSM_RX (`DSM_Rx_cyrf6936.c`), Sanwa (`Sanwa_cyrf6936.c`: it takes DSM's code table) |
 
 CFlie and Propel, which wait for ESB acks, are in the MULTI-Module repo's
 build only (`Multiprotocol/*.ino` unchanged, `MPM_SKETCH`), untested: no
@@ -821,6 +821,31 @@ FT12: 89 of 92). The CC27 needs `radio_poll()` in its idle loop for
 FT18: the 366-byte RX of a reply (11 chips, the 96 early bits) streams
 through its 255-byte FIFO, and is lost if the CPU does not copy it out
 as it arrives (FT12's 175 bytes fit).
+
+## Sanwa FHSS-1
+
+Protocol 113, "Sanwa" (the number not agreed upstream yet): the Sanwa /
+Airtronics FHSS-1 receivers (92224, 92124; transmitters RDS8000, Aero Sport 5),
+`Sanwa_cyrf6936.c`, a copy of the MULTI-Module's `.ino`. FHSS-2, 3 and 4 are
+other protocols. The packets and the hop generator are described at the end
+of the file. 8 channels in Sanwa's order (E A T R 5 6 7 8, the channel map
+off with the radio's option), no failsafe or telemetry known.
+
+- **ID:** the module's (`rx_tx_addr`, another one per receiver number), one
+  bit of its first byte changed if the XOR of the 4 bytes is even: 32 hop
+  orders.
+- **Bind:** 2 s of bind packets, at the normal power (`SANWA_SetPower()`).
+  The receiver first (button held at power up, about 2 s), then the
+  module's bind within 10 s.
+- **CYRF6936 emulation:** the 20 byte packets have no SOP and no preamble,
+  their last 4 bytes come after TX GO, as the chip's buffer takes 16. For
+  that case `cyrf6936.c` makes the chips itself and writes the late bytes
+  into the packet the RF core is sending. They come 3 ms after TX GO: the
+  CC2755's TX FIFO reads 4.3 ms ahead of the air. A packet is 1276 bytes
+  for the radio (`RADIO_MAX_PKT_LEN`, 1300 on the CC2755).
+
+The test radio page (`tools/sniffer_web/radio.html`) drives it from a
+ZBDongle-P.
 
 ## Tests
 

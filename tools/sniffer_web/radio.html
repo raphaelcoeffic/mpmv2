@@ -3,15 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Futaba Test Radio</title>
-<meta name="description" content="Drive Futaba FASST, FASSTest, T-FHSS and S-FHSS receivers from the browser with a Sonoff ZBDongle-P, with receiver telemetry">
+<title>Test Radio</title>
+<meta name="description" content="Drive Futaba FASST, FASSTest, T-FHSS, S-FHSS and Sanwa / Airtronics FHSS-1 receivers from the browser with a Sonoff ZBDongle-P, with receiver telemetry">
 <!--
-  A test radio for Futaba receivers: flashes the MPM port (build-zbp
+  A test radio for Futaba and Sanwa receivers: flashes the MPM port (build-zbp
   zbdongle-p-firmware.bin, published next to this page as FIRMWARE) on a
   Sonoff ZBDongle-P through the CC2652P's ROM boot loader, then plays the
   radio's side of the MULTI-Module serial link (100000 baud 8E2, a frame every
   7 ms, as tools/bench/radio_sim.py): protocol FASST (110: 10ch, MULT, 7ch,
-  FT18, FT12) or Futaba (21: S-FHSS, T-FHSS Surface / SR / Air), bind, power, failsafe, channels from
+  FT18, FT12), Futaba (21: S-FHSS, T-FHSS Surface / SR / Air) or Sanwa (113:
+  FHSS-1; no failsafe, no telemetry), bind, power, failsafe, channels from
   sliders. Telemetry: the module's status frames (type 0x01) and the Futaba
   replies (type 0x13, FASSTest and T-FHSS alike: mpm_frame.h): receiver
   voltage, link quality, S.BUS2 sensor slots decoded as the type picked per slot.
@@ -115,8 +116,8 @@ td select { padding: 2px 4px; }
 </head>
 <body>
 <main>
-<h1>Futaba Test Radio</h1>
-<p class="sub">Drives a Futaba receiver (FASST, FASSTest, T-FHSS, S-FHSS) from this page, with a Sonoff
+<h1>Test Radio</h1>
+<p class="sub">Drives a Futaba (FASST, FASSTest, T-FHSS, S-FHSS) or Sanwa / Airtronics (FHSS-1) receiver from this page, with a Sonoff
 ZBDongle-P USB stick, and shows its telemetry. For bench tests: servos and sensors, no
 model to fly. Recording a transmitter instead? Use the <a href="index.html">sniffer page</a>.</p>
 
@@ -175,7 +176,7 @@ puts Zigbee back.</p>
 <p class="hint" id="bind-hint"></p>
 <div class="warnbox"><b>Props off, motors unplugged.</b> The stick sends as long as this page
 runs and the tab is open. Stop (or closing the page) cuts the signal: the receiver goes to its
-failsafe, so set one (step 5) if an ESC is connected.</div>
+failsafe<span id="t-fs-warn"></span>.</div>
 <div class="status" id="st-run"></div>
 <div class="row">
   <span class="hint" id="st-ee" style="flex:1"></span>
@@ -185,7 +186,7 @@ failsafe, so set one (step 5) if an ESC is connected.</div>
 
 <section id="s-sticks" class="off">
 <h2><span class="num">4</span>Channels</h2>
-<p class="hint">±100 % = 1020..2020 µs, centre 1520 µs (Futaba). Double-click a slider to centre it.
+<p class="hint"><span id="t-us"></span> Double-click a slider to centre it.
 Channels 9-16 stay centred.</p>
 <div class="chans" id="chans"></div>
 <div class="row">
@@ -267,6 +268,12 @@ const SYSTEMS = {
   sfhss: { name: "S-FHSS", proto: 21, sub: 0, telem: null, chans: 8, linkMs: 10000,
            bind: "Press Bind (the stick sends at full power for 10 s), then hold the receiver's Link button " +
                  "with the receiver on, within 50 cm of the stick, until its LED stays on." },
+  // us: pulse at the centre, per % (Futaba's otherwise); noFs: no failsafe known
+  sanwa: { name: "Sanwa / Airtronics FHSS-1 (92224, 92124...)", proto: 113, sub: 0, telem: null, chans: 8, us: [1500, 5.12], noFs: true,
+           bind: "Receiver off, within 50 cm of the stick. Hold its bind button while switching it on, let go after " +
+                 "about 2 seconds: its light blinks slowly. Then press Bind here within 10 seconds (the stick sends the " +
+                 "bind for 2 seconds). The light should end up solid; if not, do it once more. The receiver's sockets are in " +
+                 "Sanwa's order: 1 elevator (CH2 here), 2 aileron (CH1), 3 throttle, 4 rudder. FHSS-1 receivers only, not FHSS-2, 3 or 4." },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -747,7 +754,7 @@ function frameNow() {
     rx: +$("f-rx").value, option: 0, bind: !idleFrames && binding && !sys.linkMs,
     range: pw === "range", low: pw !== "full", ch: channelValues(),
   };
-  if (!idleFrames && frameCount % FS_EVERY === 0 && !binding)
+  if (!idleFrames && frameCount % FS_EVERY === 0 && !binding && !sys.noFs)
     return { ...base, failsafe: true, ch: fsValues || new Array(16).fill(2047) };
   return base;
 }
@@ -943,7 +950,14 @@ function showHint() {
   $("bind-hint").textContent = "To bind: " + s.bind;
   $("b-bind").hidden = s.proto === 110 && !s.telem;  // FASST: the receiver's button only
   $("t-none").textContent = s.telem ? "" : "This system has no telemetry: only the stick's status shows here.";
-  for (let i = 0; i < chanEls.length; i++) chanEls[i].row.style.opacity = i < s.chans ? 1 : 0.4;
+  for (let i = 0; i < chanEls.length; i++) {
+    chanEls[i].row.style.opacity = i < s.chans ? 1 : 0.4;
+    showChan(i);
+  }
+  const [mid, step] = s.us || FUTABA_US;
+  $("t-us").textContent = `±100 % = ${Math.round(mid - 100 * step)}..${Math.round(mid + 100 * step)} µs, centre ${mid} µs.`;
+  $("s-fs").hidden = !!s.noFs;
+  $("t-fs-warn").textContent = s.noFs ? " (this page can't set one for this system)" : ", so set one (step 5) if an ESC is connected";
 }
 
 $("f-system").onchange = () => {
@@ -1036,7 +1050,7 @@ function checkBind(flags) {
 
 // Channels
 const chanEls = [];
-const NAMES = ["Aileron", "Elevator", "Throttle", "Rudder"];
+const NAMES = ["Aileron", "Elevator", "Throttle", "Rudder"], FUTABA_US = [1520, 5];
 for (let i = 0; i < 8; i++) {
   const row = document.createElement("div");
   row.className = "ch";
@@ -1050,8 +1064,8 @@ for (let i = 0; i < 8; i++) {
   showChan(i);
 }
 function showChan(i) {
-  const p = +chanEls[i].input.value;
-  chanEls[i].val.textContent = `${p > 0 ? "+" : ""}${p} % ${Math.round(1520 + 5 * p)} µs`;
+  const p = +chanEls[i].input.value, [mid, step] = SYSTEMS[$("f-system").value].us || FUTABA_US;
+  chanEls[i].val.textContent = `${p > 0 ? "+" : ""}${p} % ${Math.round(mid + step * p)} µs`;
 }
 function channelValues() {
   const ch = new Array(16).fill(CH_CENTER);

@@ -93,6 +93,10 @@ uint16_t AFHDS2A_RX_callback();
 void BAYANG_RX_init();
 uint16_t BAYANG_RX_callback();
 #endif
+#ifdef SANWA_CYRF6936_INO
+void SANWA_init();
+uint16_t SANWA_callback();
+#endif
 #ifdef DSM_RX_CYRF6936_INO
 void DSM_RX_init();
 uint16_t DSM_RX_callback();
