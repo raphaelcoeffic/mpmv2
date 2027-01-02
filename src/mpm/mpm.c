@@ -182,6 +182,17 @@ __attribute__((weak)) void mpm_protocol_prepare() {}
 // callbacks, what the chips do by themselves (a packet received)
 __attribute__((weak)) void mpm_protocol_idle() {}
 
+// Protocol layer hook (multi/mpm_compat.c): the channel order follows
+// mpm.disable_ch_map. At each frame and before a protocol starts
+__attribute__((weak)) void mpm_protocol_ch_map() {}
+
+// The radio's flag, for the protocols which support it
+static void _update_ch_map()
+{
+  mpm.disable_ch_map = _cur.disable_ch_map && _proto && _proto->ch_map;
+  mpm_protocol_ch_map();
+}
+
 // The protocol (re)started, as the MPM's DEBUG_SERIAL lines
 static void _log_start()
 {
@@ -239,6 +250,7 @@ static void _protocol_init()
       if (p->id != mpm.protocol) continue;
       _proto = p;
       _sub_valid = mpm.sub_protocol == 0 || mpm.sub_protocol < p->n_sub;
+      _update_ch_map();
       if (_sub_valid) {
         mpm_protocol_prepare();
         p->init();
@@ -271,7 +283,6 @@ static void _process_frame(const mpm_frame_t* f)
   mpm.low_power = f->low_power;
   mpm.disable_telem = f->disable_telem;
   mpm.telem_invert = f->telem_invert;
-  mpm.disable_ch_map = f->disable_ch_map && _proto && _proto->ch_map;
   memcpy(mpm.data, f->data, f->data_len);
   mpm.data_len = f->data_len;
 
@@ -299,6 +310,7 @@ static void _process_frame(const mpm_frame_t* f)
   }
   _cur = *f;
   _cur_valid = true;
+  _update_ch_map();
 
   mpm.channel_aux = 0;
   for (uint8_t i = 0; i < 8; i++)

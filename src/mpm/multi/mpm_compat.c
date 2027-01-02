@@ -97,6 +97,22 @@ void mpm_protocol_prepare()
   pps_counter = 0;
 }
 
+// The core's channel order hook, as update_serial_data() of Multiprotocol.ino
+void mpm_protocol_ch_map()
+{
+  static bool off;
+  if (off == mpm.disable_ch_map) return;
+  off = mpm.disable_ch_map;
+  if (off) {
+    for (uint8_t i = 0; i < 4; i++) CH_AETR[i] = CH_TAER[i] = CH_EATR[i] = i;
+  } else {
+    CH_AETR[0] = AILERON, CH_AETR[1] = ELEVATOR, CH_AETR[2] = THROTTLE, CH_AETR[3] = RUDDER;
+    CH_TAER[0] = THROTTLE, CH_TAER[1] = AILERON, CH_TAER[2] = ELEVATOR, CH_TAER[3] = RUDDER;
+    CH_EATR[0] = ELEVATOR, CH_EATR[1] = AILERON, CH_EATR[2] = THROTTLE, CH_EATR[3] = RUDDER;
+  }
+  debugln("channel map %s", off ? "off" : "on");
+}
+
 // The core's idle hook: the chips' transactions go on between callbacks
 void mpm_protocol_idle()
 {

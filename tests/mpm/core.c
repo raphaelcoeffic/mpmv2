@@ -68,7 +68,15 @@ static int _cb_n;
 static int _inits;
 static int _end_binds;
 
-static void _test_init() { _inits++; }
+// The channel order the protocols see (multi/mpm_compat.c's in the firmware)
+static bool _ch_map_off, _ch_map_off_init;
+void mpm_protocol_ch_map() { _ch_map_off = mpm.disable_ch_map; }
+
+static void _test_init()
+{
+  _inits++;
+  _ch_map_off_init = _ch_map_off;
+}
 static uint16_t _test_callback()
 {
   if (_cb_n < 4096) _cb_times[_cb_n] = _us;
@@ -444,6 +452,35 @@ static void test_invalid()
   CHECK(s && memcmp(s->data + 8, "NoSub\0\0", 7) == 0 && s->data[16] == 0);
 }
 
+// "Disable channel mapping": only with protocols supporting it, at once (no
+// restart), and right from the init after a change of protocol
+static void test_ch_map()
+{
+  _switch(127, 0, 20000);
+  CHECK(!mpm.disable_ch_map && !_ch_map_off && !_ch_map_off_init);
+  int inits = _inits;
+  _radio.disable_ch_map = true;
+  _run(10000);
+  CHECK(mpm.disable_ch_map && _ch_map_off && _inits == inits);
+  _radio.disable_ch_map = false;
+  _run(10000);
+  CHECK(!mpm.disable_ch_map && !_ch_map_off && _inits == inits);
+
+  // not supported: the flag ignored, in the init too
+  _radio.disable_ch_map = true;
+  _run(10000);
+  _radio.protocol = 10;
+  _run(20000);
+  CHECK(_inits == inits + 1 && !_ch_map_off_init && !_ch_map_off && !mpm.disable_ch_map);
+  // and back: off before the init
+  _radio.protocol = 127;
+  _run(20000);
+  CHECK(_inits == inits + 2 && _ch_map_off_init && _ch_map_off);
+
+  _radio.disable_ch_map = false;
+  _run(10000);
+}
+
 static void test_proto_list()
 {
   // As EdgeTX scans: 0xFF, then 0, 1, ... until 0xFF comes back
@@ -685,6 +722,7 @@ int main()
   test_input_loss();
   test_bind();
   test_invalid();
+  test_ch_map();
   test_proto_list();
   test_ppm();
   test_ppm_parse();

@@ -109,7 +109,11 @@ something a shorter end of frame could fix (a channel is up to 2.2 ms).
 With short gaps two frames can also read as one (a 16 channel frame once,
 the first 8 channels right).
 
-Not there yet: PPM telemetry and the bind button in PPM mode, channel order remapping (`disable_ch_map` is decoded only), the telemetry
+"Disable channel mapping" of the radio (protocols with `ch_map`: DSM, FlySky,
+AFHDS2A, Futaba, Sanwa...) sends the channels in the radio's order, as the
+MPM: `mpm_protocol_ch_map()` sets `CH_AETR`, `CH_TAER` and `CH_EATR`.
+
+Not there yet: PPM telemetry and the bind button in PPM mode, the telemetry
 buffer level flag, wait-for-bind, the bind button, `MULTI_SYNC` (input sync
 frames), the telemetry formats other than `MULTI_TELEMETRY` (`Telemetry.ino`:
 FrSky hub, S.Port, AFHDS2A and DSM frames only).
