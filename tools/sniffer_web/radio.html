@@ -268,12 +268,14 @@ const SYSTEMS = {
   sfhss: { name: "S-FHSS", proto: 21, sub: 0, telem: null, chans: 8, linkMs: 10000,
            bind: "Press Bind (the stick sends at full power for 10 s), then hold the receiver's Link button " +
                  "with the receiver on, within 50 cm of the stick, until its LED stays on." },
-  // us: pulse at the centre, per % (Futaba's otherwise); noFs: no failsafe known
-  sanwa: { name: "Sanwa / Airtronics FHSS-1 (92224, 92124...)", proto: 113, sub: 0, telem: null, chans: 8, us: [1500, 5.12], noFs: true,
+  // us: pulse at the centre, per % (Futaba's otherwise); noFs: failsafe set in the receiver only;
+  // eatr: the firmware takes AETR and sends EATR: CH1 and CH2 swapped before, CHn here = socket n
+  sanwa: { name: "Sanwa / Airtronics FHSS-1 (92224, 92124...)", proto: 113, sub: 0, telem: null, chans: 8, us: [1500, 5.12], noFs: true, eatr: true,
+           names: ["Elevator", "Aileron", "Throttle", "Rudder"],
            bind: "Receiver off, within 50 cm of the stick. Hold its bind button while switching it on, let go after " +
                  "about 2 seconds: its light blinks slowly. Then press Bind here within 10 seconds (the stick sends the " +
-                 "bind for 2 seconds). The light should end up solid; if not, do it once more. The receiver's sockets are in " +
-                 "Sanwa's order: 1 elevator (CH2 here), 2 aileron (CH1), 3 throttle, 4 rudder. FHSS-1 receivers only, not FHSS-2, 3 or 4." },
+                 "bind for 2 seconds). The light should end up solid; if not, do it once more. CH1 to CH8 here are the receiver's " +
+                 "sockets 1 to 8, in Sanwa's order: 1 elevator, 2 aileron, 3 throttle, 4 rudder. FHSS-1 receivers only, not FHSS-2, 3 or 4." },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -754,6 +756,7 @@ function frameNow() {
     rx: +$("f-rx").value, option: 0, bind: !idleFrames && binding && !sys.linkMs,
     range: pw === "range", low: pw !== "full", ch: channelValues(),
   };
+  if (sys.eatr) [base.ch[0], base.ch[1]] = [base.ch[1], base.ch[0]];
   if (!idleFrames && frameCount % FS_EVERY === 0 && !binding && !sys.noFs)
     return { ...base, failsafe: true, ch: fsValues || new Array(16).fill(2047) };
   return base;
@@ -952,12 +955,13 @@ function showHint() {
   $("t-none").textContent = s.telem ? "" : "This system has no telemetry: only the stick's status shows here.";
   for (let i = 0; i < chanEls.length; i++) {
     chanEls[i].row.style.opacity = i < s.chans ? 1 : 0.4;
+    chanEls[i].name.title = (s.names || NAMES)[i] || "";
     showChan(i);
   }
   const [mid, step] = s.us || FUTABA_US;
   $("t-us").textContent = `±100 % = ${Math.round(mid - 100 * step)}..${Math.round(mid + 100 * step)} µs, centre ${mid} µs.`;
   $("s-fs").hidden = !!s.noFs;
-  $("t-fs-warn").textContent = s.noFs ? " (this page can't set one for this system)" : ", so set one (step 5) if an ESC is connected";
+  $("t-fs-warn").textContent = s.noFs ? " (set in the receiver with its bind button, see its manual; a bind erases it)" : ", so set one (step 5) if an ESC is connected";
 }
 
 $("f-system").onchange = () => {
@@ -1054,13 +1058,13 @@ const NAMES = ["Aileron", "Elevator", "Throttle", "Rudder"], FUTABA_US = [1520, 
 for (let i = 0; i < 8; i++) {
   const row = document.createElement("div");
   row.className = "ch";
-  row.innerHTML = `<b title="${NAMES[i] || ""}">CH${i + 1}</b><input type="range" min="-125" max="125" step="1" aria-label="Channel ${i + 1}"><span class="val"></span>`;
-  const input = row.querySelector("input"), val = row.querySelector(".val");
+  row.innerHTML = `<b>CH${i + 1}</b><input type="range" min="-125" max="125" step="1" aria-label="Channel ${i + 1}"><span class="val"></span>`;
+  const input = row.querySelector("input"), val = row.querySelector(".val"), name = row.querySelector("b");
   input.value = i === 2 ? -100 : 0;
   input.oninput = () => showChan(i);
   input.ondblclick = () => { input.value = 0; showChan(i); };
   $("chans").append(row);
-  chanEls.push({ row, input, val });
+  chanEls.push({ row, input, val, name });
   showChan(i);
 }
 function showChan(i) {

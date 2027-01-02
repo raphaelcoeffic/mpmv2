@@ -833,7 +833,9 @@ Airtronics FHSS-1 receivers (92224, 92124; transmitters RDS8000, Aero Sport 5),
 `Sanwa_cyrf6936.c`, a copy of the MULTI-Module's `.ino`. FHSS-2, 3 and 4 are
 other protocols. The packets and the hop generator are described at the end
 of the file. 8 channels in Sanwa's order (E A T R 5 6 7 8, the channel map
-off with the radio's option), no failsafe or telemetry known.
+off with the radio's option), no telemetry known. The failsafe is the
+receiver's own (92124: CH1 to CH4, set with its bind button, erased by a
+bind). Three receivers bound and driven from the test radio page.
 
 - **ID:** the module's (`rx_tx_addr`, another one per receiver number), one
   bit of its first byte changed if the XOR of the 4 bytes is even: 32 hop
